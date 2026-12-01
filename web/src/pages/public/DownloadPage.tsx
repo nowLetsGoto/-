@@ -9,7 +9,7 @@ import type { MouseEvent } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
 import { Collapse, QRCode } from '@seakoi/console-kit';
 import type { DownloadBuild, Environment, Platform, PublicBuildVersion } from '../../api/builds';
-import { isShareableUrl } from '../../api/builds';
+import { isShareableUrl, recordSharedDownload } from '../../api/builds';
 import { Button, Radio, Segmented } from '../../components/Controls';
 import { DetailDrawer } from '../../components/DetailDrawer';
 import {
@@ -209,51 +209,31 @@ function DownloadVersions({
 
 function DownloadLink({
   build,
-  devicePlatform,
   disabled,
   onClick,
-  onInstallHelp,
 }: {
   build: DownloadBuild;
-  devicePlatform: Platform | null;
   disabled: boolean;
   onClick: (event: MouseEvent<HTMLAnchorElement>) => void;
-  onInstallHelp: () => void;
 }): JSX.Element {
-  const installUrl =
-    devicePlatform === 'ios' && build.platform === 'ios' ? build.iosInstallUrl : '';
-  if (
-    devicePlatform === 'ios' &&
-    build.platform === 'ios' &&
-    !installUrl &&
-    build.downloadFileUrl
-  ) {
-    return (
-      <Button
-        className="download-install"
-        type="button"
-        disabled={disabled}
-        onClick={onInstallHelp}
-      >
-        <img src={infoIcon} alt="" />
-        <span>在线安装暂不可用</span>
-        <small>查看安装说明</small>
-      </Button>
-    );
-  }
+  // 同步到 R2 且配了公开域名时直接下载 CDN；否则回落本站文件接口（会即时签名）。
+  const fileUrl = build.downloadDirectUrl || build.downloadFileUrl;
+  // iOS 配了在线安装地址时点的是 itms-services，装不了才退回文件下载。
+  const installUrl = build.iosInstallUrl ?? '';
+  const href = installUrl || fileUrl;
   return (
     <a
       className={`download-install${disabled ? ' is-disabled' : ''}`}
-      href={installUrl || build.downloadFileUrl || undefined}
+      href={href || undefined}
       onClick={(event) => {
-        if (!build.downloadFileUrl) event.preventDefault();
+        if (!href) event.preventDefault();
         else onClick(event);
       }}
-      aria-disabled={disabled || !build.downloadFileUrl}
+      aria-disabled={disabled || !href}
     >
       <img src={downloadIcon} alt="" />
       <span>
-        {!build.downloadFileUrl
+        {!href
           ? '分享暂不可用'
           : disabled
             ? installUrl
@@ -277,7 +257,6 @@ function DeviceDownloadAction({
   disabled,
   onSwitch,
   onDownload,
-  onInstallHelp,
 }: {
   build: DownloadBuild;
   devicePlatform: Platform | null;
@@ -285,18 +264,9 @@ function DeviceDownloadAction({
   disabled: boolean;
   onSwitch: (platform: Platform) => void;
   onDownload: (event: MouseEvent<HTMLAnchorElement>) => void;
-  onInstallHelp: () => void;
 }): JSX.Element {
   if (!devicePlatform || devicePlatform === build.platform) {
-    return (
-      <DownloadLink
-        build={build}
-        devicePlatform={devicePlatform}
-        disabled={disabled}
-        onClick={onDownload}
-        onInstallHelp={onInstallHelp}
-      />
-    );
+    return <DownloadLink build={build} disabled={disabled} onClick={onDownload} />;
   }
   const label = platformLabel(devicePlatform);
   return (
@@ -337,7 +307,26 @@ export function DownloadPage(): JSX.Element {
     error,
     versionsError,
     reload,
+    refreshBuild,
   } = usePublicDownload(id, shareToken);
+
+  // 分享页打开后包才同步到 R2 时，自动把下载链接切成 CDN 直链。
+  // 只在缺直链时轮询；拿到直链或 10 分钟后停止，避免长期无效请求。
+  const pollingBuildID = build?.id;
+  const hasDirectURL = !!build?.downloadDirectUrl;
+  useEffect(() => {
+    if (!shared || !pollingBuildID || hasDirectURL) return;
+    const deadline = Date.now() + 10 * 60 * 1000;
+    const timer = window.setInterval(() => {
+      if (Date.now() >= deadline) {
+        window.clearInterval(timer);
+        return;
+      }
+      refreshBuild();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [shared, pollingBuildID, hasDirectURL, refreshBuild]);
+
   const [environment, setEnvironment] = useEnvironment(build?.environment);
   const [sheet, setSheet] = useState<'versions' | 'help' | 'qr' | null>(null);
   const [pendingVersion, setPendingVersion] = useState('');
@@ -480,6 +469,11 @@ export function DownloadPage(): JSX.Element {
     if (downloadDisabled) {
       event.preventDefault();
       return;
+    }
+    // 直链绕过本站文件接口，原来的计数点不会触发；这里补一次。
+    // 计数是旁路，失败也不能拦住用户下载。
+    if (selectedBuild?.downloadDirectUrl && shareToken) {
+      void recordSharedDownload(selectedBuild.id, shareToken).catch(() => {});
     }
     setDownloadDisabled(true);
     clearTimeout(downloadTimer.current);
@@ -830,7 +824,6 @@ export function DownloadPage(): JSX.Element {
                     disabled={downloadDisabled}
                     onSwitch={changePlatform}
                     onDownload={onDownload}
-                    onInstallHelp={() => setSheet('help')}
                   />
                 </div>
               ) : (
@@ -896,7 +889,6 @@ export function DownloadPage(): JSX.Element {
             disabled={downloadDisabled}
             onSwitch={changePlatform}
             onDownload={onDownload}
-            onInstallHelp={() => setSheet('help')}
           />
         ) : (
           <Button className="download-install" type="button" disabled>
@@ -907,7 +899,7 @@ export function DownloadPage(): JSX.Element {
           {selectedBuild?.platform === 'ios'
             ? selectedBuild.iosInstallUrl
               ? '请在 Safari 中打开安装 · 安装结果由 iOS 系统提示'
-              : '在线安装暂不可用 · 点击查看安装说明'
+              : '在线安装暂不可用 · 请向发布方获取安装链接'
             : '原始安装包 · 仅供内部使用'}
         </p>
       </footer>

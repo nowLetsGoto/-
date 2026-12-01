@@ -11,10 +11,8 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"strconv"
-	"strings"
 
 	"github.com/go-chi/chi/v5"
 
@@ -192,6 +190,15 @@ func (h *BuildHandler) SharedDownloadFile(w http.ResponseWriter, r *http.Request
 	return h.streamFile(w, r, id, mode, ref)
 }
 
+// SharedDownloadCount 给绕过本站中转的 CDN 直链补记一次下载。
+func (h *BuildHandler) SharedDownloadCount(w http.ResponseWriter, r *http.Request) error {
+	shareHeaders(w)
+	if err := h.svc.RecordSharedDownload(r.Context(), chi.URLParam(r, "id"), shareToken(r)); err != nil {
+		return err
+	}
+	return OK(w, nil)
+}
+
 // 详情使用请求头，原生文件下载使用 query；同时出现不一致凭证时失败关闭。
 func shareToken(r *http.Request) string {
 	header := r.Header.Get("X-Share-Token")
@@ -212,6 +219,16 @@ func shareHeaders(w http.ResponseWriter) {
 }
 
 func (h *BuildHandler) streamFile(w http.ResponseWriter, r *http.Request, id string, mode contract.SessionMode, ref contract.FileRef) error {
+	// 已镜像到 R2 就 302 跳转到签名直链：文件字节直接由 R2 下发，
+	// 不占用本机带宽（家宽 / 小带宽云主机的主要瓶颈）。
+	// 跳转后浏览器不再回源，因此这里主动计数——真正的传输结果由 R2 负责。
+	if signed := h.svc.R2SignedURL(r.Context(), ref); signed != "" {
+		h.svc.RecordDownload(id, mode)
+		shareHeaders(w)
+		http.Redirect(w, r, signed, http.StatusFound)
+		return nil
+	}
+
 	file, err := os.Open(ref.AbsPath)
 	if err != nil {
 		return NotFound("包文件不存在或已被移除")
@@ -233,19 +250,15 @@ func (h *BuildHandler) streamFile(w http.ResponseWriter, r *http.Request, id str
 
 	written, copyErr := io.Copy(w, file)
 	if copyErr == nil && written == size {
-		h.svc.IncrDownloadCount(id, mode)
+		h.svc.RecordDownload(id, mode)
 	} else {
 		log.Printf("下载未完成，不计数 id=%s written=%d size=%d err=%v", id, written, size, copyErr)
 	}
 	return nil
 }
 
+// contentDisposition 委托 storage 实现：本机下载与 R2 对象元数据共用同一套编码，
+// 保证两条下载路径返回的文件名一致。
 func contentDisposition(name string) string {
-	ascii := strings.Map(func(r rune) rune {
-		if r > 127 || r == '"' || r == '\\' || r == '\r' || r == '\n' {
-			return '_'
-		}
-		return r
-	}, name)
-	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, ascii, url.PathEscape(name))
+	return storage.ContentDisposition(name)
 }

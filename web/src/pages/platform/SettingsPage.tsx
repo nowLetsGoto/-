@@ -1,16 +1,36 @@
 /**
  * 平台集成页：按公司范围与 settings.read/write 权限读取、维护通知和上传凭证。
- * 职责：配置 Webhook（开关 / 地址 / 签名密钥 / 推送字段）并测试投递；展示外部上传接口、轮换 API Key。
- * 输入：GET /api/v1/settings、当前项目 key（仅用于外部接口示例的占位值）；
+ * 职责：配置 Webhook（开关 / 地址 / 签名密钥 / 推送字段）并测试投递；
+ *       配置 R2 对象存储并测试连通性；只读展示公网隧道状态；
+ *       展示外部上传接口、轮换 API Key。
+ * 输入：GET /api/v1/settings、GET /api/v1/settings/r2、当前项目 key（仅用于外部接口示例的占位值）；
  *       输出：PUT 保存、POST 测试、POST 轮换 Key、复制 API Key 与调用示例。
  * 边界：不做字段合法性判断（服务端校验）、不缓存设置副本；
  *       切换 Tab 不重复取数，只有保存后以服务端返回的值为准；
  *       配置归属由登录身份决定，超管维护平台兜底；当前项目只用于调用示例。
  */
 import { useEffect, useState } from 'react';
-import type { Settings, WebhookConfig, WebhookField, WebhookTestResult } from '../../api/settings';
+import type {
+  R2Config,
+  R2TestResult,
+  R2UpdateRequest,
+  Settings,
+  TunnelStatus,
+  WebhookConfig,
+  WebhookField,
+  WebhookTestResult,
+} from '../../api/settings';
 import type { WebhookProvider } from '../../api/settings';
-import { getSettings, rotateApiKey, testWebhook, updateWebhook } from '../../api/settings';
+import {
+  getR2,
+  getSettings,
+  getTunnelStatus,
+  rotateApiKey,
+  testR2,
+  testWebhook,
+  updateR2,
+  updateWebhook,
+} from '../../api/settings';
 import { errorMessage } from '../../api/client';
 import { useCurrentProject } from '../../hooks/useProjects';
 import { useCopyText } from '../../hooks/useCopyText';
@@ -20,8 +40,10 @@ import { WEBHOOK_PROVIDERS } from '../../utils/format';
 import { Button, Checkbox, Input, Segmented } from '../../components/Controls';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
 import { ErrorState, Loading } from '../../components/States';
+import { R2Panel } from './R2Panel';
+import { TunnelPanel } from './TunnelPanel';
 
-type Tab = 'webhook' | 'api';
+type Tab = 'webhook' | 'r2' | 'tunnel' | 'api';
 
 export function SettingsPage(): JSX.Element {
   const copyText = useCopyText();
@@ -39,6 +61,19 @@ export function SettingsPage(): JSX.Element {
   const [testing, setTesting] = useState(false);
   const [notice, setNotice] = useState('');
   const [testResult, setTestResult] = useState<WebhookTestResult | null>(null);
+  // R2 配置单独持有：它与 Webhook 是两套配置，接口也是两条，
+  // 合并在一个状态对象里会让「哪个字段属于哪条接口」变得靠记忆。
+  const [r2, setR2] = useState<R2Config | null>(null);
+  const [r2Saving, setR2Saving] = useState(false);
+  const [r2Testing, setR2Testing] = useState(false);
+  const [r2Notice, setR2Notice] = useState('');
+  const [r2TestResult, setR2TestResult] = useState<R2TestResult | null>(null);
+  // 保存成功后自增，用作面板的 key 触发重挂载：
+  // 重挂载会把「是否正在替换密钥」这类本地状态复位，
+  // 否则保存完仍停在输入框里，看起来像没生效。
+  const [r2Revision, setR2Revision] = useState(0);
+  // 隧道状态单独持有：它的来源是本机文件与 launchd，与另外两套配置无关。
+  const [tunnel, setTunnel] = useState<TunnelStatus | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -60,6 +95,95 @@ export function SettingsPage(): JSX.Element {
       cancelled = true;
     };
   }, []);
+
+  /**
+   * 首次切到「对象存储」时才取 R2 配置。
+   *
+   * 不在页面初始化时一起取：R2 是可选项，多数访问平台集成的人只为改 Webhook，
+   * 为它多发一次请求没有意义。
+   */
+  useEffect(() => {
+    if (tab !== 'r2' || r2) {
+      return;
+    }
+    let cancelled = false;
+    getR2()
+      .then((config) => {
+        if (!cancelled) setR2(config);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setR2Notice(errorMessage(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, r2]);
+
+  /**
+   * 首次切到「公网隧道」才取状态：它要读本机文件并探活公网，
+   * 多数访问平台集成的人不需要关心隧道，没必要每次进页面都付出这个开销。
+   */
+  useEffect(() => {
+    if (tab !== 'tunnel' || tunnel) {
+      return;
+    }
+    let cancelled = false;
+    getTunnelStatus()
+      .then((status) => {
+        if (!cancelled) setTunnel(status);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled)
+          setTunnel({
+            configured: false,
+            authorized: false,
+            running: false,
+            reachable: false,
+            tunnelId: '',
+            hostname: '',
+            upstream: '',
+            connectors: -1,
+            message: errorMessage(err),
+          });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, tunnel]);
+
+  const saveR2 = async (input: R2UpdateRequest): Promise<void> => {
+    if (r2Saving || !canWrite) {
+      return;
+    }
+    setR2Saving(true);
+    setR2Notice('');
+    setR2TestResult(null);
+    try {
+      // 以服务端返回值为准：密钥是否已配置只有库知道，本地猜不出来。
+      setR2(await updateR2(input));
+      setR2Revision((n) => n + 1);
+      setR2Notice('已保存并生效');
+    } catch (err) {
+      setR2Notice(errorMessage(err));
+    } finally {
+      setR2Saving(false);
+    }
+  };
+
+  const runR2Test = async (): Promise<void> => {
+    if (r2Testing || !canWrite) {
+      return;
+    }
+    setR2Testing(true);
+    setR2TestResult(null);
+    try {
+      setR2TestResult(await testR2());
+    } catch (err) {
+      setR2Notice(errorMessage(err));
+    } finally {
+      setR2Testing(false);
+    }
+  };
 
   /** 用服务端返回的权威值覆盖本地副本，避免保存后界面与库里不一致。 */
   const applySettings = (settings: Settings): void => {
@@ -173,6 +297,8 @@ export function SettingsPage(): JSX.Element {
           value={tab}
           options={[
             { value: 'webhook', label: 'Webhook' },
+            { value: 'r2', label: '对象存储' },
+            { value: 'tunnel', label: '公网隧道' },
             { value: 'api', label: '外部 API' },
           ]}
           onChange={setTab}
@@ -193,6 +319,28 @@ export function SettingsPage(): JSX.Element {
           onSave={() => void save()}
           onTest={() => void runTest()}
         />
+      ) : tab === 'r2' ? (
+        r2 ? (
+          <R2Panel
+            key={r2Revision}
+            data={r2}
+            saving={r2Saving}
+            testing={r2Testing}
+            notice={r2Notice}
+            testResult={r2TestResult}
+            canWrite={canWrite}
+            onSave={(input) => void saveR2(input)}
+            onTest={() => void runR2Test()}
+          />
+        ) : (
+          <Loading text="正在读取存储配置…" />
+        )
+      ) : tab === 'tunnel' ? (
+        tunnel ? (
+          <TunnelPanel data={tunnel} canWrite={canWrite} onUpdate={setTunnel} />
+        ) : (
+          <Loading text="正在读取隧道状态…" />
+        )
       ) : (
         <ApiPanel
           configured={data.apiKeyConfigured}
@@ -412,9 +560,33 @@ function ApiPanel({
 
   // 仅用于生成给人复制的示例；真正的下载地址由服务端按 PUBLIC_BASE_URL 生成。
   const origin = window.location.origin;
+  const key = plainKey || '<你的 API Key>';
+  // 大包推荐三步直传：字节不经过 Tunnel，也不会受 100 MB 请求体上限影响。
+  // 票据里的 header 必须原样带上，示例只写占位符，避免前端硬编码签名头。
+  const curlDirect = [
+    '# 1. 取票据',
+    `curl -X POST ${origin}/api/v1/open/builds/upload-ticket \\`,
+    `  -H "X-API-Key: ${key}" \\`,
+    '  -H "Content-Type: application/json" \\',
+    `  -d '{"project":"${projectKey}","fileName":"app-release.apk","size":124927223,"contentType":"application/vnd.android.package-archive"}'`,
+    '',
+    '# 2. 直传 R2（把票据返回的 putUrl 与 header 原样代入）',
+    'curl -X PUT "$PUT_URL" \\',
+    '  -H "Content-Type: <票据 header.Content-Type>" \\',
+    '  -H "Cache-Control: <票据 header.Cache-Control>" \\',
+    '  -H "Content-Disposition: <票据 header.Content-Disposition>" \\',
+    '  --data-binary @./app-release.apk',
+    '',
+    '# 3. 提交元信息，返回 201 + Build',
+    `curl -X POST ${origin}/api/v1/open/builds/stage-from-r2 \\`,
+    `  -H "X-API-Key: ${key}" \\`,
+    '  -H "Content-Type: application/json" \\',
+    `  -d '{"uploadToken":"<票据 uploadToken>","project":"${projectKey}","environment":"test","platform":"android","changelog":"修复登录态过期"}'`,
+  ].join('\n');
   const curl = [
+    '# 小包兼容：一步式 multipart',
     `curl -X POST ${origin}/api/v1/open/builds \\`,
-    `  -H "X-API-Key: ${plainKey || '<你的 API Key>'}" \\`,
+    `  -H "X-API-Key: ${key}" \\`,
     `  -F "project=${projectKey}" \\`,
     '  -F "file=@./app-release.apk" \\',
     '  -F "environment=test" \\',
@@ -434,7 +606,10 @@ function ApiPanel({
           <div>
             <dt>接口</dt>
             <dd>
-              <code>POST /api/v1/open/builds</code>
+              <code>POST /api/v1/open/builds/upload-ticket</code> → PUT R2 →{' '}
+              <code>POST /api/v1/open/builds/stage-from-r2</code>
+              <br />
+              <span className="settings-hint">小包仍可用一步式 POST /api/v1/open/builds</span>
             </dd>
           </div>
           <div>
@@ -445,7 +620,7 @@ function ApiPanel({
           </div>
           <div>
             <dt>格式</dt>
-            <dd>multipart/form-data，单包上限 200 MB</dd>
+            <dd>multipart/form-data，单包上限 300 MB</dd>
           </div>
           <div>
             <dt>返回</dt>
@@ -569,14 +744,28 @@ function ApiPanel({
 
       <div className="settings-block">
         <h2>调用示例</h2>
+        <p className="settings-hint">
+          大包走三步直传：字节直接到 R2，发布后后台异步拉回本机，进度与页面上传共用同一套。 票据里的
+          header 必须原样带上。
+        </p>
+        <pre className="code-block">{curlDirect}</pre>
+        <div className="settings-actions">
+          <Button
+            className="button button-ghost"
+            type="button"
+            onClick={() => onCopy(curlDirect, '直传示例已复制')}
+          >
+            复制直传示例
+          </Button>
+        </div>
         <pre className="code-block">{curl}</pre>
         <div className="settings-actions">
           <Button
             className="button button-ghost"
             type="button"
-            onClick={() => onCopy(curl, '示例已复制')}
+            onClick={() => onCopy(curl, '一步式示例已复制')}
           >
-            复制示例
+            复制一步式示例
           </Button>
         </div>
         <p className="settings-hint">完整说明见仓库 docs/09-OPEN-API.md。</p>

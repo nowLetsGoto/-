@@ -75,17 +75,27 @@ var allowedMethods = map[string]string{
 	contract.RouteTeams:               "GET, POST",
 	contract.RouteTeamByID:            "GET, PUT",
 	contract.RouteOpenBuilds:          "POST",
+	contract.RouteOpenUploadTicket:    "POST",
+	contract.RouteOpenStageFromR2:     "POST",
 	contract.RouteSettings:            "GET, PUT",
+	contract.RouteStorageUsage:        "GET",
 	contract.RouteWebhookTest:         "POST",
 	contract.RouteBuilds:              "GET, POST",
 	contract.RouteStage:               "POST",
+	contract.RouteUploadTicket:        "POST",
+	contract.RouteStageFromR2:         "POST",
+	contract.RouteUploadAbort:         "POST",
 	contract.RouteBuildByID:           "GET, PUT, DELETE",
 	contract.RouteBuildVersions:       "GET",
 	contract.RouteBuildFile:           "GET",
+	contract.RouteBuildSyncToR2:       "POST",
+	contract.RouteBuildLocalPull:      "POST",
+	contract.RouteBuildSyncProgress:   "GET",
 	contract.RouteSharedBuild:         "GET",
 	contract.RouteSharedBuildVersions: "GET",
 	contract.RouteSharedBuildFile:     "GET",
 	contract.RouteSharedBuildManifest: "GET",
+	contract.RouteSharedDownloadCount: "POST",
 }
 
 // allowedMethodsFor 返回该请求应回填的 Allow 值。
@@ -118,9 +128,26 @@ func allowedMethodsFor(req *http.Request) string {
 		return "GET, PUT"
 	case path == contract.RouteSettings:
 		return "GET, PUT"
+	case path == contract.RouteStorageUsage:
+		return "GET"
 	case path == contract.RouteBuilds:
 		return "GET, POST"
-	case path == contract.RouteStage:
+	case path == contract.RouteOpenBuilds, path == contract.RouteOpenUploadTicket,
+		path == contract.RouteOpenStageFromR2:
+		return "POST"
+	case path == contract.RouteStage, path == contract.RouteUploadTicket,
+		path == contract.RouteStageFromR2, path == contract.RouteUploadAbort:
+		return "POST"
+	case strings.HasSuffix(path, "/sync-to-r2"), strings.HasSuffix(path, "/local-pull"),
+		strings.HasSuffix(path, "/settings/r2"), strings.HasSuffix(path, "/settings/r2/test"),
+		strings.HasSuffix(path, "/settings/tunnel"), strings.HasSuffix(path, "/settings/tunnel/check"),
+		strings.HasSuffix(path, "/settings/tunnel/restart"):
+		// 必须排在下面的通用前缀判断之前：重推是写操作，
+		// 落到默认的 GET 会让 405 响应给出错误的 Allow 头。
+		return "POST"
+	case strings.HasSuffix(path, "/sync-progress"):
+		return "GET"
+	case strings.HasSuffix(path, "/download-count"):
 		return "POST"
 	case strings.HasPrefix(path, contract.RouteBuilds+"/"):
 		if strings.Count(strings.TrimPrefix(path, contract.RouteBuilds+"/"), "/") == 0 {
@@ -143,10 +170,16 @@ func NewRouter(d Deps) http.Handler {
 		api.Get("/public/builds/{id}", middleware.Wrap(d.Builds.SharedGet))
 		api.Get("/public/builds/{id}/versions", middleware.Wrap(d.Builds.SharedVersions))
 		api.Get("/public/builds/{id}/file", middleware.Wrap(d.Builds.SharedDownloadFile))
+		// iOS 在线安装清单：itms-services 拉的就是这个 XML，同样凭分享凭证校验。
 		api.Get("/public/builds/{id}/manifest.plist", middleware.Wrap(d.Builds.SharedIOSManifest))
+		api.Post("/public/builds/{id}/download-count", middleware.Wrap(d.Builds.SharedDownloadCount))
 
 		// 外部系统上传：X-API-Key 鉴权，与管理端登录态互不影响。
-		api.With(apikey.Require(d.APIKey)).Post("/open/builds", middleware.Wrap(d.Open.Upload))
+		// 一步式 multipart 保留给小包；大包走取票据 → 直传 R2 → 提交元信息三步。
+		open := api.With(apikey.Require(d.APIKey))
+		open.Post("/open/builds", middleware.Wrap(d.Open.Upload))
+		open.Post("/open/builds/upload-ticket", middleware.Wrap(d.Open.UploadTicket))
+		open.Post("/open/builds/stage-from-r2", middleware.Wrap(d.Open.StageFromR2))
 
 		// 管理动作（上传 / 发布 / 列表 / 系统设置）需要登录；分组只加中间件，不改路由前缀。
 		api.Group(func(private chi.Router) {
@@ -160,10 +193,22 @@ func NewRouter(d Deps) http.Handler {
 			private.Delete("/builds/{id}", middleware.Wrap(d.Builds.Delete))
 			private.Get("/builds/{id}/versions", middleware.Wrap(d.Builds.Versions))
 			private.Get("/builds/{id}/file", middleware.Wrap(d.Builds.DownloadFile))
+			// 重推已淘汰的包：POST 因为会真实上传对象并改状态，不可被缓存或预取。
+			private.Post("/builds/{id}/sync-to-r2", middleware.Wrap(d.Builds.SyncToR2))
+			// 反向操作：把 R2 对象重新拉回本机，仅用于失败后主动重试。
+			private.Post("/builds/{id}/local-pull", middleware.Wrap(d.Builds.RetryLocalPull))
+			// 查询重推进度：GET 只读，供包卡片画进度条与成功/失败状态。
+			private.Get("/builds/{id}/sync-progress", middleware.Wrap(d.Builds.SyncProgress))
 			// 发布/暂存：提交时项目在请求体里，由 handler 内部判定 build.write
 			private.Post("/builds/stage", middleware.Wrap(d.Builds.Stage))
+			// 大包直传：先取票据让浏览器直接 PUT 到 R2，避开 Tunnel 的 100MB 请求体上限。
+			private.Post("/builds/upload-ticket", middleware.Wrap(d.Builds.UploadTicket))
+			private.Post("/builds/stage-from-r2", middleware.Wrap(d.Builds.StageFromR2))
+			private.Post("/builds/upload-abort", middleware.Wrap(d.Builds.UploadAbort))
 			private.Post("/builds", middleware.Wrap(d.Builds.Commit))
 			private.With(authzmw.RequireProjectPermission(d.Authz, "build.read")).Get("/builds", middleware.Wrap(d.Builds.List))
+			// 存储用量：租户一律取自登录态，前端无法通过参数查别人的用量。
+			private.Get("/storage/usage", middleware.Wrap(d.Builds.StorageUsage))
 
 			private.Get("/me", middleware.Wrap(d.People.Me))
 			// 改自己的密码只要求登录态：任何账号都该能换自己的密码，与是否超管无关。
@@ -268,6 +313,24 @@ func NewRouter(d Deps) http.Handler {
 				Post("/settings/webhook/test", middleware.Wrap(d.Settings.Test))
 			settings.With(authzmw.RequirePermission(d.Authz, contract.PermissionSettingsWrite)).
 				Post("/settings/api-key/rotate", middleware.Wrap(d.Settings.RotateAPIKey))
+
+			// R2 对象存储配置：与 Webhook 同为平台集成的一部分，权限点一致。
+			// 测试接口挂写权限而非读权限——它会真实发起网络请求，
+			// 不该让只有查看权的账号反复触发。
+			settings.With(authzmw.RequirePermission(d.Authz, contract.PermissionSettingsRead)).
+				Get("/settings/r2", middleware.Wrap(d.Settings.GetR2))
+			settings.With(authzmw.RequirePermission(d.Authz, contract.PermissionSettingsWrite)).
+				Put("/settings/r2", middleware.Wrap(d.Settings.UpdateR2))
+			settings.With(authzmw.RequirePermission(d.Authz, contract.PermissionSettingsWrite)).
+				Post("/settings/r2/test", middleware.Wrap(d.Settings.TestR2))
+
+			// 公网隧道：只读展示 + 显式检查 + 重启，不提供配置编辑（见 service/tunnel 注释）。
+			settings.With(authzmw.RequirePermission(d.Authz, contract.PermissionSettingsRead)).
+				Get("/settings/tunnel", middleware.Wrap(d.Settings.GetTunnel))
+			settings.With(authzmw.RequirePermission(d.Authz, contract.PermissionSettingsRead)).
+				Post("/settings/tunnel/check", middleware.Wrap(d.Settings.CheckTunnel))
+			settings.With(authzmw.RequirePermission(d.Authz, contract.PermissionSettingsWrite)).
+				Post("/settings/tunnel/restart", middleware.Wrap(d.Settings.RestartTunnel))
 		})
 
 		// 角色管理：三个权限点分别守读、写、删。

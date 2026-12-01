@@ -130,6 +130,57 @@ const (
 	MetaFallback = "fallback"
 )
 
+// 本机留底状态：描述包的字节在本机磁盘上处于什么情况，与 r2_state 各自独立。
+//
+// 为什么要两个状态字段：一个包可以「R2 有、本机没有」（直传刚完成，尚未拉回），
+// 也可以「本机有、R2 已淘汰」（空间回收后留底仍在）。二者描述不同事实，
+// 合成一个字段就会出现「既已淘汰又待拉回」这类无法表达的中间态。
+const (
+	// LocalAbsent 表示本机没有副本，需要从 R2 拉回。
+	LocalAbsent = "absent"
+	// LocalPulling 表示正在拉回，用于避免重复触发与前端提示"归档中"。
+	LocalPulling = "pulling"
+	// LocalPresent 表示本机已归档，是下载走本地流式的前提。
+	LocalPresent = "present"
+	// LocalFailed 表示拉回失败，等待下次巡检重试，需要人工关注。
+	LocalFailed = "failed"
+)
+
+// 对象存储状态：描述包的字节在 R2 桶里处于什么情况。
+//
+// 与 local_state 互补：两者组合才能表达「能不能下载、要不要重推」。
+// 例如 synced + absent 表示「能从 CDN 下载，但本机还没留底」，
+// evicted + present 表示「已被淘汰，但本机有副本，可随时重推」。
+const (
+	// R2StatePending 表示尚未同步到 R2。
+	R2StatePending = "pending"
+	// R2StateSynced 表示对象在桶里且可用，下载优先走 CDN 直链。
+	R2StateSynced = "synced"
+	// R2StateEvicted 表示对象已被容量淘汰。r2_key 仍保留，供重推复用。
+	R2StateEvicted = "evicted"
+	// R2StateFailed 表示同步失败，需要人工关注。
+	R2StateFailed = "failed"
+)
+
+// 一次「同步到 R2」的进度状态。
+//
+// 后台上传仍在进行时前端用它画进度条；完成后保留一段时间，
+// 让卡片能显示绿色成功或红色失败，而不是瞬间消失。
+const (
+	SyncStateIdle      = "idle"
+	SyncStateRunning   = "running"
+	SyncStateSucceeded = "succeeded"
+	SyncStateFailed    = "failed"
+)
+
+// SyncProgress 是一次后台重推的实时进度。
+type SyncProgress struct {
+	State string `json:"state"`
+	Bytes int64  `json:"bytes"`
+	Total int64  `json:"total"`
+	Error string `json:"error"`
+}
+
 // AccountLevel 是管理身份层级：决定「能管谁、管多大范围」，与业务角色完全正交。
 // 取值与 api/openapi.yaml 的 AccountLevel.enum、users.account_level 的 CHECK 约束一一对应。
 // 顺序从高到低；新增层级必须同时改三处并在此注释里说明，避免各层各自解释大小关系。
@@ -222,20 +273,50 @@ const (
 	// RoutePlatformTenantStatus 启停公司；与 ByID 分开是因为它是"改状态"而非"改资料"。
 	RoutePlatformTenantStatus = APIPrefix + "/platform/tenants/{id}/status"
 	RouteSettings             = APIPrefix + "/settings"
-	RouteWebhookTest          = APIPrefix + "/settings/webhook/test"
-	RouteAPIKeyRotate         = APIPrefix + "/settings/api-key/rotate"
-	RouteOpenBuilds           = APIPrefix + "/open/builds"
-	RouteStage                = APIPrefix + "/builds/stage"
-	RouteBuilds               = APIPrefix + "/builds"
-	RouteBuildByID            = APIPrefix + "/builds/{id}"
-	RouteBuildVersions        = APIPrefix + "/builds/{id}/versions"
-	RouteBuildFile            = APIPrefix + "/builds/{id}/file"
-	RouteSharedBuild          = APIPrefix + "/public/builds/{id}"
-	RouteSharedBuildVersions  = APIPrefix + "/public/builds/{id}/versions"
-	RouteSharedBuildFile      = APIPrefix + "/public/builds/{id}/file"
-	RouteSharedBuildManifest  = APIPrefix + "/public/builds/{id}/manifest.plist"
-	RouteHealth               = "/healthz"
-	RouteDownloadPage         = "/d/{id}"
+	// RouteSettingsR2 读写 R2 对象存储配置；测试接口单独一条，因为它会发起网络请求。
+	RouteSettingsR2     = APIPrefix + "/settings/r2"
+	RouteSettingsR2Test = APIPrefix + "/settings/r2/test"
+	// 隧道只做只读展示、显式检查与重启，不提供配置编辑（理由见 service/tunnel）。
+	RouteSettingsTunnel        = APIPrefix + "/settings/tunnel"
+	RouteSettingsTunnelCheck   = APIPrefix + "/settings/tunnel/check"
+	RouteSettingsTunnelRestart = APIPrefix + "/settings/tunnel/restart"
+	// RouteStorageUsage 返回当前租户的存储用量，供「应用」页头部容量条使用。
+	RouteStorageUsage = APIPrefix + "/storage/usage"
+	RouteWebhookTest  = APIPrefix + "/settings/webhook/test"
+	RouteAPIKeyRotate = APIPrefix + "/settings/api-key/rotate"
+	RouteOpenBuilds   = APIPrefix + "/open/builds"
+	// 外部系统的大包直传：先取票据、CI 直接 PUT 到 R2，再提交元信息完成发布。
+	// 与页面上传共用 service，只把「字节从哪来」改成外部调用方。
+	RouteOpenUploadTicket = APIPrefix + "/open/builds/upload-ticket"
+	RouteOpenStageFromR2  = APIPrefix + "/open/builds/stage-from-r2"
+	RouteStage            = APIPrefix + "/builds/stage"
+	// 直传 R2：先取票据，浏览器 PUT 到 R2，再让后端回拉解析。
+	// 三个接口合起来替代 stage，用于超过 Tunnel 100MB 上限的大包。
+	RouteUploadTicket  = APIPrefix + "/builds/upload-ticket"
+	RouteStageFromR2   = APIPrefix + "/builds/stage-from-r2"
+	RouteUploadAbort   = APIPrefix + "/builds/upload-abort"
+	RouteBuilds        = APIPrefix + "/builds"
+	RouteBuildByID     = APIPrefix + "/builds/{id}"
+	RouteBuildVersions = APIPrefix + "/builds/{id}/versions"
+	RouteBuildFile     = APIPrefix + "/builds/{id}/file"
+	// RouteBuildSyncToR2 把已被容量淘汰的包重新推到对象存储。
+	// 本机是权威副本，淘汰只回收 R2——想恢复 CDN 加速下载就走这个接口。
+	RouteBuildSyncToR2 = APIPrefix + "/builds/{id}/sync-to-r2"
+	// RouteBuildLocalPull 重新触发「下载到本机」。失败态用它主动重试，
+	// 不必等下一轮巡检（最长 2 小时）。
+	RouteBuildLocalPull = APIPrefix + "/builds/{id}/local-pull"
+	// RouteBuildSyncProgress 查询一次后台重推的上传进度，供包卡片显示进度条。
+	RouteBuildSyncProgress   = APIPrefix + "/builds/{id}/sync-progress"
+	RouteSharedBuild         = APIPrefix + "/public/builds/{id}"
+	RouteSharedBuildVersions = APIPrefix + "/public/builds/{id}/versions"
+	RouteSharedBuildFile     = APIPrefix + "/public/builds/{id}/file"
+	// RouteSharedBuildManifest 是 Apple OTA 安装清单，iOS 在线安装的唯一入口。
+	// 与文件接口共用分享凭证，校验失败同样返回 404；它不是 JSON 接口。
+	RouteSharedBuildManifest = APIPrefix + "/public/builds/{id}/manifest.plist"
+	// RouteSharedDownloadCount 记录一次分享页直链下载，用于浏览器绕过本站中转时补计数。
+	RouteSharedDownloadCount = APIPrefix + "/public/builds/{id}/download-count"
+	RouteHealth              = "/healthz"
+	RouteDownloadPage        = "/d/{id}"
 )
 
 // 契约级上限，与 x-constants 对齐。
@@ -263,8 +344,10 @@ const (
 	MaxTeamDescLen       = 200
 	MaxRelationCount     = 200
 	StageTokenTTLSeconds = 3600
-	ParseTimeoutSeconds  = 5
-	ParseReadLimitMB     = 5
+	// 解析超时放宽到 20s：直传场景通过 HTTP Range 读取远端 manifest，
+	// 跨境网络下冷块回源可能耗时 10s+，5s 过于激进会导致元数据解析失败。
+	ParseTimeoutSeconds = 20
+	ParseReadLimitMB    = 5
 	// AuthTokenTTLSeconds 登录令牌有效期（12 小时）；与 x-constants.authTokenTTLSeconds 一致。
 	AuthTokenTTLSeconds = 43200
 )
@@ -281,8 +364,8 @@ var APIRoutes = []string{
 	RouteProjects, RouteProjectByKey,
 	RoutePeople, RoutePersonByID, RouteTeams, RouteTeamByID,
 	RoutePermissions, RouteMenus, RouteRoles, RouteRoleByID,
-	RouteSettings, RouteWebhookTest, RouteAPIKeyRotate, RouteOpenBuilds,
-	RouteStage, RouteBuilds, RouteBuildByID, RouteBuildVersions, RouteBuildFile, RouteSharedBuild, RouteSharedBuildVersions, RouteSharedBuildFile, RouteSharedBuildManifest, RouteHealth,
+	RouteSettings, RouteSettingsR2, RouteSettingsR2Test, RouteSettingsTunnel, RouteSettingsTunnelCheck, RouteSettingsTunnelRestart, RouteWebhookTest, RouteAPIKeyRotate, RouteOpenBuilds, RouteOpenUploadTicket, RouteOpenStageFromR2, RouteStorageUsage,
+	RouteStage, RouteUploadTicket, RouteStageFromR2, RouteUploadAbort, RouteBuilds, RouteBuildByID, RouteBuildVersions, RouteBuildFile, RouteBuildSyncToR2, RouteBuildLocalPull, RouteBuildSyncProgress, RouteSharedBuild, RouteSharedBuildVersions, RouteSharedBuildFile, RouteSharedBuildManifest, RouteSharedDownloadCount, RouteHealth,
 }
 
 // Webhook 可推送字段的键：与 api/openapi.yaml 的 x-webhook-fields 键集合一致。
@@ -449,6 +532,77 @@ type WebhookTestResult struct {
 	Delivered  bool   `json:"delivered"`
 	StatusCode int    `json:"statusCode"`
 	Message    string `json:"message"`
+}
+
+// R2Config 是 R2 通道在设置页的可见形态。
+//
+// **不含密钥明文，也不含密钥密文**：密文对前端毫无用处（无法解密），
+// 而一旦进入响应体就会落到浏览器缓存、代理日志与抓包记录里。
+// 页面只需要知道「配没配过」，因此用 SecretConfigured 表达。
+type R2Config struct {
+	AccountID        string `json:"accountId"`
+	AccessKeyID      string `json:"accessKeyId"`
+	Bucket           string `json:"bucket"`
+	PublicBaseURL    string `json:"publicBaseUrl"`
+	SecretConfigured bool   `json:"secretConfigured"`
+}
+
+// R2UpdateRequest 是保存 R2 配置的请求体。
+//
+// secret 单独成字段并用 changeSecret 区分意图，而不是让空串兼任三种含义：
+//   - changeSecret=false：沿用已有密钥（页面未点「替换」时的常态）
+//   - changeSecret=true 且 secret 非空：换成新密钥
+//   - changeSecret=true 且 secret 为空：清除密钥
+//
+// 若只用一个空串表达，就无法区分「我不想改」与「我要删掉」——
+// 前者是绝大多数保存操作，后者是偶尔为之，混在一起必然误删。
+type R2UpdateRequest struct {
+	AccountID     string `json:"accountId"`
+	AccessKeyID   string `json:"accessKeyId"`
+	Bucket        string `json:"bucket"`
+	PublicBaseURL string `json:"publicBaseUrl"`
+	Secret        string `json:"secret"`
+	ChangeSecret  bool   `json:"changeSecret"`
+}
+
+// TunnelStatus 是公网隧道的只读状态，供平台集成页展示。
+//
+// 刻意不提供编辑字段：隧道配置在本机 ~/.cloudflared/ 下，
+// 且登录必须浏览器人工授权、DNS 必须去 Cloudflare 控制台改。
+// 页面真要做成表单，只会出现「页面改了但文件没改」的不一致。
+type TunnelStatus struct {
+	// Configured 表示本机存在隧道配置。
+	Configured bool `json:"configured"`
+	// Authorized 表示账号凭据 cert.pem 存在。
+	// 为 false 时页面要显示「浏览器授权」指引——那是换机器后的第一步。
+	Authorized bool `json:"authorized"`
+	// Running 表示隧道进程正在运行（用 launchctl print 判定，非探活）。
+	Running bool `json:"running"`
+	// Reachable 表示 PUBLIC_BASE_URL 从当前机器能访问——这是用户真正关心的结果。
+	Reachable bool `json:"reachable"`
+	// TunnelID 是隧道 id；没有配置时为空。
+	TunnelID string `json:"tunnelId"`
+	// Hostname 是对外域名（来自 PUBLIC_BASE_URL）。
+	Hostname string `json:"hostname"`
+	// Upstream 是隧道的本地上游地址。
+	Upstream string `json:"upstream"`
+	// Connectors 是活跃连接器数，-1 表示未检查。
+	Connectors int `json:"connectors"`
+	// Message 是面向管理员的简短说明。
+	Message string `json:"message"`
+}
+
+// R2TestResult 是连接测试结果。
+//
+// 三项分别对应一次真实故障，页面按项展示而不是笼统报"连接失败"：
+//   - CredentialsOK：密钥能否签名（错则上传/下载全部 401）
+//   - BucketOK：桶是否存在且可写（错则是桶名或权限问题）
+//   - PublicURL 则验证自定义域名能否真的取到对象（错则页面正常但下载 404）
+type R2TestResult struct {
+	CredentialsOK bool   `json:"credentialsOk"`
+	BucketOK      bool   `json:"bucketOk"`
+	PublicURLOK   bool   `json:"publicUrlOk"`
+	Message       string `json:"message"`
 }
 
 // IsValidWebhookField 判断字段键是否在允许集合内。
@@ -1142,13 +1296,45 @@ type Build struct {
 	FileSize         int64  `json:"fileSize"`
 	FileExt          string `json:"fileExt"`
 	RelativePath     string `json:"relativePath"`
+	// R2Key 是文件在对象存储中的对象名；空串表示尚未镜像，下载走本机磁盘。
+	// 不对外暴露（json:"-"）：它是存储实现细节，前端只需要下载地址。
+	// TenantID 是所属公司，由项目反查得到（团队分区取 projects.tenant_id，
+	// 单人分区取项目创建者的 users.tenant_id）。json:"-" 因为它是内部路由依据：
+	// R2 按公司隔离后，每条对象存储调用都要凭它选中该公司的客户端，
+	// 但前端不该看到也不该能指定这个值。
+	TenantID         string `json:"-"`
+	R2Key            string `json:"-"`
 	MetaSource       string `json:"metaSource"`
 	DownloadCount    int64  `json:"downloadCount"`
 	DownloadPagePath string `json:"downloadPagePath"`
 	DownloadPageURL  string `json:"downloadPageUrl"`
 	DownloadFileURL  string `json:"downloadFileUrl"`
-	IOSInstallURL    string `json:"iosInstallUrl"`
-	CreatedAt        string `json:"createdAt"`
+	// IOSInstallURL 是 itms-services 安装地址，嵌套同凭证的 HTTPS 安装清单。
+	// 只有 iOS、有效分享且 PUBLIC_BASE_URL 为 HTTPS 时才有值；其余为空串，
+	// 前端据此回退成「下载 IPA 文件」，不假装能在线安装。
+	IOSInstallURL string `json:"iosInstallUrl"`
+	// DownloadSharePath 是带分享凭证的相对路径，供后台「下载页」按钮做 SPA 跳转。
+	// 与 DownloadPagePath 只差 query：后者是内部预览（需登录），前者打开对外
+	// 分享页（免登录），符合运营人员点按钮的预期。无有效分享时为空串。
+	DownloadSharePath string `json:"downloadSharePath"`
+	// PinKind 非空表示该版本被固定，永不参与容量淘汰。前端据此显示"已固定"。
+	PinKind string `json:"pinKind"`
+	// R2State 是对象存储侧的同步状态（pending / synced / evicted）。
+	// 前端据此决定是否显示「同步到 R2」按钮：已淘汰的包需要人工重推。
+	R2State string `json:"r2State"`
+	// LocalState 是本机留底状态（absent / pulling / present / failed）。
+	// 前端据此显示「归档中」提示，并在 absent 时提示尚不可离线下载。
+	//
+	// 这两个状态字段都进列表：它们直接决定行内要显示什么操作，
+	// 而其余治理字段（r2_bytes、last_accessed_at 等）只用于内部决策，不进 DTO。
+	LocalState string `json:"localState"`
+	// LocalPulledBytes 是已下载到本机的字节数，配合 FileSize 可算出进度百分比。
+	// 存在数据库而不是只放内存：切换菜单或换标签页后仍需继续显示进度。
+	LocalPulledBytes int64 `json:"localPulledBytes"`
+	// LocalError 是拉回失败的原因，失败时前端显示红字提示。
+	// 只给可读文案，不含堆栈或内部路径——它是给管理员看的操作依据。
+	LocalError string `json:"localError"`
+	CreatedAt  string `json:"createdAt"`
 	// OwnerUserID 是上传者账号 id；system 表示由外部 API 或历史数据产生。
 	OwnerUserID string `json:"ownerUserId"`
 }
@@ -1170,8 +1356,12 @@ type SharedBuild struct {
 	DownloadPagePath string `json:"downloadPagePath"`
 	DownloadPageURL  string `json:"downloadPageUrl"`
 	DownloadFileURL  string `json:"downloadFileUrl"`
-	IOSInstallURL    string `json:"iosInstallUrl"`
-	CreatedAt        string `json:"createdAt"`
+	// IOSInstallURL 是 itms-services 安装地址；非 iOS、无有效分享或基址非 HTTPS 时为空串。
+	IOSInstallURL string `json:"iosInstallUrl"`
+	// DownloadDirectURL 是对象已同步到 R2 且配置了公开域名时的 CDN 直链。
+	// 分享页优先用它下载，跳过本站 302 中转；为空则回落到 DownloadFileURL。
+	DownloadDirectURL string `json:"downloadDirectUrl"`
+	CreatedAt         string `json:"createdAt"`
 }
 
 // PublicBuildVersion 是下载页环境、平台与版本选择的白名单投影：
@@ -1206,11 +1396,59 @@ type StageResult struct {
 	Warnings   []string   `json:"warnings"`
 }
 
+// UploadTicketInput 申请直传票据：只描述文件本身与归属项目。
+//
+// Project 用于把租户与项目编进 R2 对象 key，使对象自带归属信息——
+// 这样即使数据库记录丢失，也能从对象路径反推出它属于哪个租户的哪个项目，
+// 支撑"每晚从 R2 反向补录"的恢复能力。
+type UploadTicketInput struct {
+	Project     string `json:"project"`
+	FileName    string `json:"fileName"`
+	Size        int64  `json:"size"`
+	ContentType string `json:"contentType"`
+}
+
+// UploadTicket 是直传 R2 的凭据。
+//
+// 流程：前端拿 putUrl 直接 PUT 文件到 R2（字节不经过本机与 Tunnel），
+// 成功后调 stage-from-r2 让后端回拉本地并解析元信息，拿到 stageToken 再走原有 commit。
+type UploadTicket struct {
+	UploadToken string `json:"uploadToken"`
+	PutURL      string `json:"putUrl"`
+	// Header 是 PUT 时必须显式设置的请求头：content-type、cache-control、content-disposition。
+	// Content-Length 也参与签名，但由浏览器按文件大小自动发送，不能也不必由前端设置
+	// （手动 setRequestHeader 会被浏览器拒绝并报 unsafe header）。
+	Header map[string]string `json:"header"`
+	// ExpiresInSeconds 告知前端签名有效期，便于在失败时提示"请重新选择文件"。
+	ExpiresInSeconds int `json:"expiresInSeconds"`
+}
+
+// StageFromR2Input 让后端把已直传到 R2 的对象回拉本地并解析。
+type StageFromR2Input struct {
+	UploadToken string `json:"uploadToken"`
+}
+
 // CommitInput 是提交发布请求体，**恰好 9 个字段**：项目 + token + 表单最终值。
 // 不含文件、不含解析结果、不含 touched 标记，也不含 metaSource（来源由服务端派生）。
 type CommitInput struct {
 	Project     string `json:"project"`
 	StageToken  string `json:"stageToken"`
+	Environment string `json:"environment"`
+	Platform    string `json:"platform"`
+	AppName     string `json:"appName"`
+	PackageID   string `json:"packageId"`
+	Version     string `json:"version"`
+	BuildNumber string `json:"buildNumber"`
+	Changelog   string `json:"changelog"`
+}
+
+// OpenStageFromR2Input 是外部 API 直传的最后一步。
+//
+// 它只包含 uploadToken 与表单字段，不传文件：字节已由调用方 PUT 到 R2，
+// 服务端校验后会复用 StageFromR2 与 Create 完成发布。字段留空时由解析结果补齐。
+type OpenStageFromR2Input struct {
+	UploadToken string `json:"uploadToken"`
+	Project     string `json:"project"`
 	Environment string `json:"environment"`
 	Platform    string `json:"platform"`
 	AppName     string `json:"appName"`
@@ -1246,6 +1484,55 @@ type ListResult struct {
 	Platform    string  `json:"platform"`
 }
 
+// StorageUsageGroup 是按「项目 + 环境 + 平台」聚合的一行用量。
+// 这是运营看数据的最小粒度："哪个项目的哪个环境占得多"是唯一能指导清理的问题。
+type StorageUsageGroup struct {
+	ProjectKey  string `json:"projectKey"`
+	Environment string `json:"environment"`
+	Platform    string `json:"platform"`
+	BuildCount  int    `json:"buildCount"`
+	R2Bytes     int64  `json:"r2Bytes"`
+}
+
+// StorageUsage 是当前租户的存储用量视图，供「应用」页头部容量条使用。
+//
+// 所有派生量（剩余额度、可上传数量）都由服务端算好再下发：
+// 前端只负责展示，不重复实现配额口径——两处各算一遍必然漂移。
+type StorageUsage struct {
+	UsedBytes  int64 `json:"usedBytes"`
+	QuotaBytes int64 `json:"quotaBytes"`
+	// FreeBytes 是剩余额度；已超额时为 0，不返回负数。
+	FreeBytes int64 `json:"freeBytes"`
+	// EstimatedUploads 按现有包的平均体积估算还能上传几个；无历史包时为 0。
+	EstimatedUploads int `json:"estimatedUploads"`
+
+	// BuildCount 是记录总数（含已淘汰的），R2BuildCount 是仍占 R2 的。
+	// 两者分开是让管理员区分"历史有多少版本"与"当前占了多少配额"。
+	BuildCount   int `json:"buildCount"`
+	R2BuildCount int `json:"r2BuildCount"`
+
+	MaxVersions       int `json:"maxVersions"`
+	RemainingVersions int `json:"remainingVersions"`
+
+	PendingCount int `json:"pendingCount"`
+	FailedCount  int `json:"failedCount"`
+
+	// 本机留底视图。与 R2 那组字段并列而不合并，因为两者上限性质不同：
+	// R2 是 9GB 配额（云端免费额度），本机上限取决于磁盘还剩多少。
+	//
+	// LocalBytes 只统计 local_state='present' 的包。不能累加 file_size：
+	// 直传包的记录里有大小，但字节只在 R2、本机没有文件。
+	LocalBytes   int64 `json:"localBytes"`
+	LocalBuilds  int   `json:"localBuilds"`
+	LocalMissing int   `json:"localMissing"`
+	// DiskFreeBytes 是存储所在磁盘的可用空间；查询失败时为 0，
+	// 前端据此隐藏本机那一段，而不是显示一个会误导人的 0。
+	DiskFreeBytes int64 `json:"diskFreeBytes"`
+
+	// Groups 按占用从大到小排序，最该清理的排在最前。
+	Groups []StorageUsageGroup `json:"groups"`
+}
+
 // HealthStatus 是健康检查结果。
 type HealthStatus struct {
 	Status          string `json:"status"`
@@ -1260,6 +1547,14 @@ type FileRef struct {
 	ContentType string
 	FileName    string
 	Size        int64
+
+	// R2Key 非空表示该文件已镜像到 R2，可直接用签名直链下载；
+	// 为空则 handler 走本机磁盘流式，并在后台补传 R2。
+	R2Key string
+
+	// TenantID 是文件所属公司，用于选中该公司的 R2 客户端。
+	// 按公司隔离后每个桶不同，没有它就不知道该往哪个桶签地址。
+	TenantID string
 }
 
 // IsValidEnvironment / IsValidPlatform 是唯一的枚举校验入口。

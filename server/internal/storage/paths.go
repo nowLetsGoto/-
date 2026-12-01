@@ -8,6 +8,8 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"net/url"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -38,12 +40,36 @@ func (p *Paths) Root() string       { return p.root }
 func (p *Paths) TmpDir() string     { return filepath.Join(p.root, "tmp") }
 func (p *Paths) UploadsDir() string { return filepath.Join(p.root, "uploads") }
 
+// FreeBytes 返回存储根所在文件系统的可用字节数。
+//
+// 目录可能尚未创建（首次运行、刚清空），此时向上找到第一个存在的祖先再查：
+// 同一文件系统内的可用空间相同，这样不必为了查空间去创建一个空目录。
+func (p *Paths) FreeBytes() (int64, error) {
+	dir := p.root
+	for {
+		if _, err := os.Stat(dir); err == nil {
+			return DiskFree(dir)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return DiskFree(dir) // 到达挂载根，交给 syscall 报错
+		}
+		dir = parent
+	}
+}
+
 func (p *Paths) StagePath(token, ext string) string {
 	return filepath.Join(p.TmpDir(), token+"."+ext)
 }
 
 func (p *Paths) StageNamePath(token string) string {
 	return filepath.Join(p.TmpDir(), token+".name")
+}
+
+// StageR2KeyPath 是直传上传的伴生文件：记录该暂存文件在 R2 上的对象名。
+// commit 读到它就跳过二次上传，直接把 build 的 r2_key 指向已有对象。
+func (p *Paths) StageR2KeyPath(token string) string {
+	return filepath.Join(p.TmpDir(), token+".r2")
 }
 
 // RelativePath 只含 uploads 内部层级，数据库路径统一使用正斜杠。
@@ -94,6 +120,21 @@ func CleanFileName(raw string) string {
 		return ""
 	}
 	return name
+}
+
+// ContentDisposition 生成下载响应头，让浏览器用原始中文文件名保存。
+//
+// 两个字段并存：filename 是纯 ASCII 兜底（旧浏览器），filename* 遵循 RFC 5987
+// 携带真实名称。同一逻辑同时用于本机流式下载与 R2 对象元数据——后者让 CDN 直链
+// 也带回正确文件名，否则浏览器只能拿 URL 末段的 UUID 当名字。
+func ContentDisposition(name string) string {
+	ascii := strings.Map(func(r rune) rune {
+		if r > 127 || r == '"' || r == '\\' || r == '\r' || r == '\n' {
+			return '_'
+		}
+		return r
+	}, name)
+	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, ascii, url.PathEscape(name))
 }
 
 // 文件类型只投影契约目录，避免新增平台时维护第二份映射。

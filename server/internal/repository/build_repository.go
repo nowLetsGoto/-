@@ -20,14 +20,28 @@ import (
 )
 
 // buildColumns 是行映射的唯一列清单，顺序与 rowToBuild 的 Scan 参数严格对应。
+//
+// 收录原则是「列表或详情要显示什么」：pin_kind / r2_state / local_state 决定行内
+// 显示哪些标记与操作，因此必须在；r2_bytes、last_accessed_at、pinned_by 等
+// 只参与内部决策，由治理专用查询按需读取，不进这条热路径。
 const buildColumns = `id, environment, platform, app_name, package_id, version, build_number,
 	changelog, original_file_name, file_size, file_ext, relative_path, meta_source,
-	download_count, created_at, owner_user_id`
+	download_count, created_at, owner_user_id, r2_key, pin_kind, r2_state, local_state,
+	local_pulled_bytes, local_error`
 
-// columns 在固定列后追加项目图标：公开下载页需要它，但 Build 表本身不冗余存，
-// 统一从同分区的 projects 表按 project_id 子查询，避免图标更新后包记录还是旧值。
+// columns 在固定列后追加两个派生列，都从同分区的 projects 表按 project_id 子查询：
+//   - icon_url：公开下载页要显示，Build 表不冗余存，避免图标更新后还是旧值；
+//   - tenant_id：R2 按公司隔离后，每条对象存储调用都要凭它选中该公司的客户端。
+//
+// tenant_id 不做冗余列而是每次 join：它是「项目归哪家公司」的函数，
+// 项目若被调整归属（管理员操作），包记录不该停留在一个过期的副本上。
+//
+// 两个分区（team / solo）的 projects 表同构，可用同一份 SQL，
+// 因此这里不需要按分区分支——见 schema.sql 中「保留同构列」的说明。
 func (r *BuildRepository) columns() string {
-	return buildColumns + `, (SELECT p.icon_url FROM ` + r.project + ` p WHERE p.id = project_id)`
+	return buildColumns + `,
+		(SELECT p.icon_url FROM ` + r.project + ` p WHERE p.id = project_id),
+		coalesce((SELECT p.tenant_id::text FROM ` + r.project + ` p WHERE p.id = project_id), '')`
 }
 
 // BuildRepository 是一个分区内的 builds 表访问器；分区在构造时固定，实例本身无状态。
@@ -83,8 +97,8 @@ func (r *BuildRepository) Insert(ctx context.Context, projectID string, b *contr
 	query := `INSERT INTO ` + r.table + ` (
 		id, project_id, environment, platform, app_name, package_id, version, build_number,
 		changelog, original_file_name, file_size, file_ext, relative_path,
-		meta_source, download_count, created_at, owner_user_id
-	) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, now(), $16)
+		meta_source, download_count, created_at, owner_user_id, local_state
+	) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, now(), $16, $17)
 	RETURNING created_at, download_count`
 
 	var createdAt time.Time
@@ -92,7 +106,7 @@ func (r *BuildRepository) Insert(ctx context.Context, projectID string, b *contr
 	err = tx.QueryRowContext(ctx, query,
 		b.ID, projectID, b.Environment, b.Platform, b.AppName, b.PackageID, b.Version, b.BuildNumber,
 		b.Changelog, b.OriginalFileName, b.FileSize, b.FileExt, b.RelativePath,
-		b.MetaSource, 0, ownerUserID(b.OwnerUserID),
+		b.MetaSource, 0, ownerUserID(b.OwnerUserID), b.LocalState,
 	).Scan(&createdAt, &count)
 	if err != nil {
 		return fmt.Errorf("写入包元数据失败: %w", err)
@@ -203,20 +217,52 @@ func (r *BuildRepository) ListSiblingVersions(ctx context.Context, id string, in
 	return items, projectKey, nil
 }
 
-// IncrDownloadCount 单语句原子自增；仅在流成功完成后由 service 旁路调用。
-// 包里没这一行时同样返回 contract.NotFound(contract.ResourceBuild)：调用方据此判断"不在这个分区"，
+// MarkR2Synced 记录「对象已就位」这一事实：对象名、占用字节、同步状态一次写全。
+//
+// 为什么三个字段一起写而不拆成 SetR2Key + SetState：
+// 它们是同一个事件（上传成功）的三个侧面，分开调用就有机会只写一半——
+// 出现「key 有了但状态还是 pending」的记录，巡检会反复重传同一个对象。
+//
+// bytes 允许为 0（对象确实可能是空文件），空 key 则直接返回：
+// 未镜像的包不该被误标为已同步。
+func (r *BuildRepository) MarkR2Synced(ctx context.Context, id, key string, bytes int64) error {
+	if key == "" {
+		return nil
+	}
+	_, err := r.db.ExecContext(ctx,
+		`UPDATE `+r.table+`
+SET r2_key = $2, r2_bytes = $3, r2_state = $4, r2_synced_at = now()
+WHERE id = $1`,
+		id, key, bytes, contract.R2StateSynced)
+	if err != nil {
+		return fmt.Errorf("记录 R2 同步结果失败: %w", err)
+	}
+	return nil
+}
+
+// RecordDownload 记录一次下载：计数自增，同时刷新访问时间。
+//
+// 两件事合在一条语句里，是因为它们描述的是同一个事实——"这个包刚被下载过"。
+// 拆成两次调用会让它们有机会只改一处：淘汰算法依赖 last_accessed_at 判断
+// "谁没人用"，一旦计数还在走而时间没更新，排序就悄悄退化成纯按上传时间，
+// 而且不会报错，只会在配额紧张时删错包。
+//
+// 包里没这一行时返回 contract.NotFound：调用方据此判断"不在这个分区"，
 // 不至于把跨分区探测的正常落空当成故障。
-func (r *BuildRepository) IncrDownloadCount(ctx context.Context, id string) (int64, error) {
+func (r *BuildRepository) RecordDownload(ctx context.Context, id string) (int64, error) {
 	var count int64
 	err := r.db.QueryRowContext(ctx,
-		`UPDATE `+r.table+` SET download_count = download_count + 1 WHERE id = $1 RETURNING download_count`,
+		`UPDATE `+r.table+`
+SET download_count = download_count + 1, last_accessed_at = now()
+WHERE id = $1
+RETURNING download_count`,
 		id,
 	).Scan(&count)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, pgx.ErrNoRows) {
 			return 0, contract.NotFound(contract.ResourceBuild)
 		}
-		return 0, fmt.Errorf("下载计数失败: %w", err)
+		return 0, fmt.Errorf("记录下载失败: %w", err)
 	}
 	return count, nil
 }
@@ -233,7 +279,8 @@ func rowToBuild(row rowScanner) (contract.Build, error) {
 		&b.ID, &b.Environment, &b.Platform, &b.AppName, &b.PackageID,
 		&b.Version, &b.BuildNumber, &b.Changelog, &b.OriginalFileName,
 		&b.FileSize, &b.FileExt, &b.RelativePath, &b.MetaSource,
-		&b.DownloadCount, &createdAt, &b.OwnerUserID, &b.ProjectIconURL,
+		&b.DownloadCount, &createdAt, &b.OwnerUserID, &b.R2Key, &b.PinKind, &b.R2State, &b.LocalState,
+		&b.LocalPulledBytes, &b.LocalError, &b.ProjectIconURL, &b.TenantID,
 	)
 	if err != nil {
 		return contract.Build{}, err

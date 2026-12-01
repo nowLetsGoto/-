@@ -133,6 +133,63 @@ BEGIN
   END LOOP;
 END $$;
 
+-- 存储治理字段：让版本淘汰可计算、可干预、可追溯。
+--
+-- 为什么需要它们：原先只有 r2_key 一个字段，只知道"有没有对象名"，
+-- 不知道同步是否成功、对象多大、是否允许淘汰、多久没被下载——
+-- 缺少这些信息就无法安全地决定该删哪个版本。
+--
+-- 全部带默认值：存量包可原地升级，无需回填脚本；
+-- r2_bytes 由 Worker 首次扫描补齐，默认 0 表示"未统计"，不计入预算。
+DO $$
+DECLARE
+  s TEXT;
+BEGIN
+  FOREACH s IN ARRAY ARRAY['team', 'solo'] LOOP
+    -- 对象同步状态：pending 待同步 / synced 已同步 / failed 同步失败 / local_only 仅本机。
+    EXECUTE format($q$ALTER TABLE %I.builds ADD COLUMN IF NOT EXISTS r2_state TEXT NOT NULL DEFAULT 'pending'$q$, s);
+    EXECUTE format('ALTER TABLE %I.builds ADD COLUMN IF NOT EXISTS r2_synced_at TIMESTAMPTZ', s);
+    -- R2 上对象的真实字节数，预算计算与用量统计的唯一依据。
+    EXECUTE format('ALTER TABLE %I.builds ADD COLUMN IF NOT EXISTS r2_bytes BIGINT NOT NULL DEFAULT 0', s);
+    -- 固定标记：空串表示可淘汰；manual 为人工钉住，永不进入淘汰候选。
+    EXECUTE format($q$ALTER TABLE %I.builds ADD COLUMN IF NOT EXISTS pin_kind TEXT NOT NULL DEFAULT ''$q$, s);
+    EXECUTE format('ALTER TABLE %I.builds ADD COLUMN IF NOT EXISTS pinned_at TIMESTAMPTZ', s);
+    EXECUTE format($q$ALTER TABLE %I.builds ADD COLUMN IF NOT EXISTS pinned_by TEXT NOT NULL DEFAULT ''$q$, s);
+    -- 最近下载时间：额度紧张时优先淘汰"没人下载的旧包"，比纯按时间更贴近实际价值。
+    EXECUTE format('ALTER TABLE %I.builds ADD COLUMN IF NOT EXISTS last_accessed_at TIMESTAMPTZ', s);
+    -- 本机留底状态：absent 无副本 / pulling 拉取中 / present 已归档 / failed 失败。
+    -- 与 r2_state 分开记：一个包可以"R2 有、本机没有"（直传刚完成），
+    -- 也可以"本机有、R2 已淘汰"（空间回收后留底仍在），两者互不决定。
+    --
+    -- 默认 absent 而不是按 r2_key 推断：r2_key 与"本机有没有文件"并非一一对应
+    -- （普通上传的包也可能早已镜像到 R2，直传包则从未落过盘），
+    -- 而 SQL 看不到文件系统。真实值由巡检核对文件后修正。
+    EXECUTE format($q$ALTER TABLE %I.builds ADD COLUMN IF NOT EXISTS local_state TEXT NOT NULL DEFAULT 'absent'$q$, s);
+    -- 拉取开始时刻：用来回收「卡在 pulling」的包。
+    -- pulling 是中间态，进程若在下载中途被杀（部署重启、崩溃），状态会永远停在 pulling，
+    -- 而巡检原先只捞 absent/failed，这些包再也不会被重试（实测卡过 18 小时）。
+    EXECUTE format('ALTER TABLE %I.builds ADD COLUMN IF NOT EXISTS local_pulling_at TIMESTAMPTZ', s);
+    -- 已下载字节数：让前端能显示「下载到本机」的实时进度。
+    -- 存数据库而不是只放内存：管理员切换菜单再切回来、或换一个标签页，
+    -- 进度都该继续显示，内存态在页面卸载后就没了。
+    EXECUTE format('ALTER TABLE %I.builds ADD COLUMN IF NOT EXISTS local_pulled_bytes BIGINT NOT NULL DEFAULT 0', s);
+    -- 拉回失败原因：失败时卡片要显示可读的红字提示，
+    -- 而不只是一个红色图标——"为什么没下载成功"是管理员唯一能据此行动的信息。
+    EXECUTE format($q$ALTER TABLE %I.builds ADD COLUMN IF NOT EXISTS local_error TEXT NOT NULL DEFAULT ''$q$, s);
+    -- 存量回填：已有 r2_key 的包，其对象就在桶里，用 file_size 作为占用估值为起点。
+    -- 只填 r2_bytes=0 的行，重复执行不会覆盖 Worker 后续测得的精确值。
+    EXECUTE format($q$
+      UPDATE %I.builds SET r2_bytes = file_size
+      WHERE r2_key IS NOT NULL AND r2_key <> '' AND r2_bytes = 0
+    $q$, s);
+    -- 有 r2_key 说明对象已上传成功，状态随之收敛，避免 Worker 反复重试。
+    EXECUTE format($q$
+      UPDATE %I.builds SET r2_state = 'synced'
+      WHERE r2_key IS NOT NULL AND r2_key <> '' AND r2_state = 'pending'
+    $q$, s);
+  END LOOP;
+END $$;
+
 -- 索引按查询形态建，两个 schema 各自持有一份同名索引。
 DO $$
 DECLARE
@@ -567,3 +624,71 @@ ALTER TABLE solo.projects DROP COLUMN IF EXISTS role_key;
 -- DROP INDEX 对约束无效，两种形态都清。
 ALTER TABLE roles DROP CONSTRAINT IF EXISTS roles_key_key;
 DROP INDEX IF EXISTS roles_key_key;
+
+-- R2 对象名：空串表示该包尚未镜像到 R2（历史包在上传后才会有）。
+-- 下载时 cos_key 非空则 302 跳转到 R2 签名直链，绕开本机带宽；
+-- 为空则走本地流式，同时后台补传。磁盘始终是权威副本，此列只是加速开关。
+DO $$
+DECLARE
+  s TEXT;
+BEGIN
+  FOREACH s IN ARRAY ARRAY['team', 'solo'] LOOP
+    EXECUTE format($q$ALTER TABLE %I.builds ADD COLUMN IF NOT EXISTS r2_key TEXT NOT NULL DEFAULT ''$q$, s);
+  END LOOP;
+END $$;
+
+-- upload_sessions · 浏览器直传 R2 的上传会话。
+--
+-- 存在的理由：Cloudflare Tunnel 免费版请求体上限 100 MB，300 MB 的包传不到本机。
+-- 改成浏览器拿预签名 URL 直接 PUT 到 R2，字节完全不经过本机和 Tunnel。
+-- 这里记录"谁在什么时间要把多大的什么文件放到哪个 key"，用于：
+--   1) 签发预签名 URL 后校验回执（大小、content-type）；
+--   2) 记住 R2 上有哪些孤立对象，会话过期后清理；
+--   3) 回拉本地时定位源对象。
+-- 状态机：pending（已签发 URL，等浏览器上传）→ uploaded（R2 已确认）→ completed（已回拉并入库）；
+--         任一步失败或超时则 expired。
+CREATE TABLE IF NOT EXISTS public.upload_sessions (
+    token            TEXT PRIMARY KEY,
+    -- key 是 R2 对象名，形如 direct/{token}.apk；与 final 的 uploads/ 路径分开，便于区分来源。
+    r2_key           TEXT NOT NULL,
+    -- 声明的大小与类型来自前端选文件时的信息，用于校验实际对象，防止偷换大小。
+    declared_size    BIGINT NOT NULL,
+    content_type     TEXT NOT NULL,
+    file_ext         TEXT NOT NULL,
+    original_name    TEXT NOT NULL DEFAULT '',
+    state            TEXT NOT NULL DEFAULT 'pending',
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at       TIMESTAMPTZ NOT NULL,
+    -- 会话所属公司：R2 按公司隔离后，commit / abort 时需要凭它选中该公司的桶。
+    -- 不从 r2_key 解析（key 里虽有租户前缀，但那是偶然的命名习惯，
+    -- 一旦 key 结构变化就会静默取到空值），而是显式记录归属。
+    tenant_id        UUID REFERENCES tenants(id)
+);
+
+-- 存量会话没有归属：留 NULL，取值时按空串处理（视为未绑定公司）。
+ALTER TABLE public.upload_sessions ADD COLUMN IF NOT EXISTS tenant_id UUID REFERENCES tenants(id);
+
+-- 过期清理按 expires_at 扫描；只关心未完成的会话。
+CREATE INDEX IF NOT EXISTS idx_upload_sessions_pending
+    ON public.upload_sessions (expires_at)
+    WHERE state IN ('pending', 'uploaded');
+
+-- ---------------------------------------------------------------------------
+-- R2 对象存储配置（每公司一份，与 system_settings 同行）
+--
+-- 为什么加在 system_settings 而不是新表：一家公司一份配置，与 Webhook 是
+-- 同一个粒度。另起一张表会引入 1:1 关联，每次读取都要多一次 JOIN 或两次查询，
+-- 而这个配置在下载热路径上会被频繁读取。
+--
+-- r2_secret_key 存的是 AES-GCM 密文（带 v1: 前缀），不是明文也不是摘要：
+-- 签名请求必须还原原文，摘要无能为力。加密与派生在 internal/secret，
+-- AUTH_SECRET 变更会导致旧密文解不开，那时需要管理员重新填写。
+--
+-- 五列全空 = 未启用 R2，下载走本机磁盘，与改造前一致。
+-- 不加 NOT NULL 约束的理由同 webhook_*：默认值已表达"未配置"，
+-- 再加约束会让存量行迁移时被迫填一个假值。
+ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS r2_account_id      TEXT NOT NULL DEFAULT '';
+ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS r2_access_key_id   TEXT NOT NULL DEFAULT '';
+ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS r2_secret_key      TEXT NOT NULL DEFAULT '';
+ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS r2_bucket          TEXT NOT NULL DEFAULT '';
+ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS r2_public_base_url TEXT NOT NULL DEFAULT '';

@@ -3,10 +3,16 @@
  * 输入：项目路径、环境/平台/搜索/排序/分页 URL 与当前权限；输出：卡片列表及操作反馈。
  * 边界：请求经 usePackageBuilds；环境经 useEnvironment；不修改安装文件、不拼 API 地址。
  */
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import type { Build, Environment, Platform, UpdateBuildRequest } from '../../api/builds';
+import type {
+  Build,
+  Environment,
+  Platform,
+  SyncProgress,
+  UpdateBuildRequest,
+} from '../../api/builds';
 import { errorMessage } from '../../api/client';
 import { Button, Input, Segmented, TextArea } from '../../components/Controls';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
@@ -18,6 +24,9 @@ import { Skeleton } from '../../components/Skeleton';
 import { Empty, ErrorState } from '../../components/States';
 import { Icon } from '../../components/icons';
 import { useDeleteAction } from '../../hooks/useDeleteAction';
+import { useSyncToR2 } from '../../hooks/useSyncToR2';
+import { useLocalProgressPolling } from '../../hooks/useLocalProgressPolling';
+import { useRetryLocalPull } from '../../hooks/useRetryLocalPull';
 import { useEnvironment } from '../../hooks/useEnvironment';
 import { useMe } from '../../hooks/useMe';
 import { usePackageBuilds } from '../../hooks/usePackageBuilds';
@@ -54,12 +63,55 @@ function PackageList({ projectKey }: { projectKey: string }): JSX.Element {
   const ascending = params.get('sort') === 'oldest';
   const { page, pageSize, change } = usePageState();
   const builds = usePackageBuilds({ project: projectKey, environment, platform });
+  const { reload: reloadBuilds } = builds;
   const [editing, setEditing] = useState<Build | null>(null);
   const [notice, setNotice] = useState('');
   const removal = useDeleteAction<Build & { label: string }>(builds.remove, () => {
     setNotice('应用包已删除，原下载页与分享链接已失效。');
     builds.reload();
   });
+  // 同步结果统一走 notice 提示；成功时刷新列表，
+  // 状态以服务端返回为准，前端不自己推测 r2State 怎么变。
+  // useCallback 保持引用稳定，避免进度恢复 effect 随每次渲染重复触发。
+  const onSyncResult = useCallback(
+    (error: string) => {
+      if (error) {
+        setNotice(error);
+        return;
+      }
+      setNotice('已同步到对象存储，下载将走 CDN 加速。');
+      reloadBuilds();
+    },
+    [reloadBuilds],
+  );
+  const {
+    progress: syncProgress,
+    sync: startSync,
+    restore: restoreSync,
+  } = useSyncToR2(onSyncResult);
+
+  // 重试下载到本机：结果同样走 notice，成功时刷新列表让进度条重新起步。
+  const { retryingID, retry: retryPull } = useRetryLocalPull(
+    useCallback(
+      (error: string) => {
+        setNotice(error || '已重新开始下载到本机。');
+        if (!error) reloadBuilds();
+      },
+      [reloadBuilds],
+    ),
+  );
+
+  // 切菜单回来会重新挂载列表页，内存中的进度状态随之消失。
+  // 服务端仍保留 10 分钟进度，按包 id 恢复即可让按钮继续禁用、进度条继续显示。
+  useEffect(() => {
+    restoreSync(builds.items.map((build) => build.id));
+  }, [builds.items, restoreSync]);
+
+  // 有包正在下载到本机时定时刷新：进度存在数据库里，
+  // 前端不自己累加，只按服务端的数字重画。
+  // 用静默刷新：普通 reload 会清空列表并闪骨架屏，
+  // 5 秒一次的话页面等于一直在闪烁。
+  useLocalProgressPolling(builds.items, builds.reloadSilently);
 
   const setFilter = (name: string, value: string): void => {
     const next = new URLSearchParams(params);
@@ -228,6 +280,10 @@ function PackageList({ projectKey }: { projectKey: string }): JSX.Element {
                 onDelete={
                   deletable ? () => removal.request({ ...build, label: build.appName }) : undefined
                 }
+                onSync={writable ? () => startSync(build.id) : undefined}
+                progress={syncProgress[build.id]}
+                onRetryPull={writable ? () => retryPull(build.id) : undefined}
+                retryingPull={retryingID === build.id}
               />
             ))}
           </div>
@@ -293,6 +349,50 @@ function PackageList({ projectKey }: { projectKey: string }): JSX.Element {
   );
 }
 
+/**
+ * 把「下载到本机」的服务端状态翻译成进度条数据；不该显示时返回 undefined。
+ *
+ * 为什么要翻译而不是直接用：服务端的 localState 是业务语义
+ * （absent / pulling / present / failed），进度条只认
+ * running / succeeded / failed 三态。这层映射让两边各说各的话，
+ * 将来服务端加状态也不会把前端组件改乱。
+ *
+ * 三种不显示的情况，各有原因：
+ *   - absent：还没开始下载，显示一条空进度条只会让人以为卡住了；
+ *   - 没有 r2 对象（pending）：本机拉不到，进度条没有意义；
+ *   - present 但没有下载记录（本地原本就有文件）：没发生过下载，
+ *     不该凭空冒出一条「下载完成」。
+ */
+function localProgressOf(build: Build): SyncProgress | undefined {
+  // 没有 R2 对象就没有「下载」这回事——字节都不在桶里。
+  if (build.r2State === 'pending') {
+    return undefined;
+  }
+  switch (build.localState) {
+    case 'pulling':
+      return {
+        state: 'running',
+        bytes: build.localPulledBytes,
+        total: build.fileSize,
+        error: '',
+      };
+    case 'present':
+      // 只有真的下载过（字节数 > 0）才显示完成条，避免给存量包凭空加一条绿条。
+      return build.localPulledBytes > 0
+        ? { state: 'succeeded', bytes: build.fileSize, total: build.fileSize, error: '' }
+        : undefined;
+    case 'failed':
+      return {
+        state: 'failed',
+        bytes: build.localPulledBytes,
+        total: build.fileSize,
+        error: build.localError,
+      };
+    default:
+      return undefined;
+  }
+}
+
 function AppMark({ build }: { build: Build }): JSX.Element {
   return build.projectIconUrl ? (
     <img className="package-mark" src={build.projectIconUrl} alt="" />
@@ -303,17 +403,110 @@ function AppMark({ build }: { build: Build }): JSX.Element {
   );
 }
 
+/**
+ * 卡片上的进度条：进行中按字节推进，成功绿色、失败红色。
+ *
+ * 同时服务「上传到 R2」与「下载到本机」两个方向——它们交互完全同构，
+ * 只是文案与数据来源不同。用一个组件 + 不同 label，比复制一份再各自演化更好维护。
+ * label 从外部传入而非放进 SyncProgress：那是接口契约，
+ * 不该为了展示而多一个只有前端才知道的字段。
+ */
+function SyncProgressBar({
+  progress,
+  label: verb,
+  onRetry,
+  retrying,
+}: {
+  progress: SyncProgress;
+  label: string;
+  /** 仅失败时使用：给出则可重试，不传则只显示失败原因。 */
+  onRetry?: () => void;
+  /** 重试请求进行中，用于禁用按钮避免连点。 */
+  retrying?: boolean;
+}): JSX.Element {
+  // 成功固定 100%；进行中与失败都按真实字节算。
+  //
+  // 失败时不能画满：那条满格的红色进度条会让人以为「已经下完但出错了」，
+  // 而实际上它是断在 22% 之类的位置。停在断点，用户才知道重试是从头再来、
+  // 以及上次是在哪儿失败的。
+  const percent =
+    progress.state === 'succeeded'
+      ? 100
+      : progress.total > 0
+        ? Math.min(100, Math.round((progress.bytes / progress.total) * 100))
+        : 0;
+  const label =
+    progress.state === 'succeeded'
+      ? `${verb}完成`
+      : progress.state === 'failed'
+        ? `${verb}失败：${progress.error || '请稍后重试'}`
+        : progress.total > 0
+          ? `${verb} ${formatBytes(progress.bytes)} / ${formatBytes(progress.total)}`
+          : `${verb}，准备中…`;
+
+  return (
+    <div
+      className={`package-sync package-sync-${progress.state}`}
+      role="progressbar"
+      aria-label={label}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={percent}
+    >
+      <div className="package-sync-label">
+        <span>{label}</span>
+        {/* 右侧固定占位：运行中显示百分比，失败时换成重试按钮。
+            两者不共存——失败后进度已停，再显示一个静止的百分比没有意义，
+            而这个位置正是用户视线落点，放重试最容易被找到。 */}
+        {/* 百分比只在「进行中」与「失败」两种状态下显示：
+            成功时条已满，数字是多余的；失败时反而更需要它——
+            用户据此知道上次断在哪儿。失败态的百分比与重试按钮并排，
+            两者都在标签行右侧，视线一致。 */}
+        {progress.state !== 'succeeded' ? <span>{percent}%</span> : null}
+        {progress.state === 'failed' && onRetry ? (
+          <button
+            className="package-sync-retry"
+            type="button"
+            onClick={onRetry}
+            disabled={retrying}
+            aria-label={`重试${verb}`}
+          >
+            {retrying ? '重试中…' : '重试'}
+          </button>
+        ) : null}
+      </div>
+      <div className="package-sync-track">
+        <div className="package-sync-fill" style={{ width: `${percent}%` }} />
+      </div>
+    </div>
+  );
+}
+
 function PackageCard({
   build,
   latest,
   onEdit,
   onDelete,
+  onSync,
+  progress,
+  onRetryPull,
+  retryingPull,
 }: {
   build: Build;
   latest: boolean;
   onEdit?: () => void;
   onDelete?: () => void;
+  onSync?: () => void;
+  progress?: SyncProgress;
+  /** 下载失败时提供重试入口；无写权限时不传，卡片只显示失败原因。 */
+  onRetryPull?: () => void;
+  retryingPull?: boolean;
 }): JSX.Element {
+  // 下载到本机的进度全部由服务端字段派生，前端不维护副本：
+  // 这样切菜单、换标签页、刷新页面看到的都是同一份事实。
+  const localProgress = localProgressOf(build);
+  const syncing = progress?.state === 'running';
+  const justSynced = progress?.state === 'succeeded';
   return (
     <article
       className="package-card"
@@ -333,6 +526,19 @@ function PackageCard({
           {platformLabel(build.platform)}
         </span>
       </div>
+      {/* 上传到 R2 的进度：用户点「同步到 R2」后出现，终态保留约 10 分钟。 */}
+      {progress && progress.state !== 'idle' ? (
+        <SyncProgressBar progress={progress} label="同步到 R2" />
+      ) : null}
+      {/* 下载到本机的进度：数据来自数据库，切菜单回来仍在，终态永久保留。 */}
+      {localProgress ? (
+        <SyncProgressBar
+          progress={localProgress}
+          label="下载到本机"
+          onRetry={onRetryPull}
+          retrying={retryingPull}
+        />
+      ) : null}
       <div className="package-version-row">
         <div className="package-version">
           <strong title={build.version}>{build.version}</strong>
@@ -359,11 +565,31 @@ function PackageCard({
         <time dateTime={build.createdAt}>{formatDate(build.createdAt)}</time>
       </div>
       <div className="package-card-footer">
-        <Link className="button package-download" to={build.downloadPagePath}>
+        {/* 优先打开分享页（免登录）；无有效分享时退回内部预览（需登录）。 */}
+        <Link
+          className="button package-download"
+          to={build.downloadSharePath || build.downloadPagePath}
+        >
           下载页
           <Icon name="external" size={14} />
         </Link>
         <div className="package-actions">
+          {/* 只在「对象确实不在 R2」时出现：巡检淘汰为 evicted 才需要人工重推。
+              列表可能有延迟：刚同步成功时后端状态已是 synced，但列表还没刷新，
+              因此同时用进度终态挡住按钮，避免用户重复上传。 */}
+          {onSync && build.r2State === 'evicted' && !justSynced ? (
+            <Button
+              className="button button-quiet"
+              type="button"
+              onClick={onSync}
+              disabled={syncing}
+              aria-label={`将 ${build.appName} ${build.version} 同步到对象存储`}
+              title="对象已被容量淘汰，点击用本机副本重建并恢复 CDN 加速"
+            >
+              <Icon name="cloud" />
+              {syncing ? '同步中…' : '同步到 R2'}
+            </Button>
+          ) : null}
           {onEdit ? (
             <Button
               className="button button-quiet"

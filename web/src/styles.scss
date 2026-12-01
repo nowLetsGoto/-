@@ -1891,6 +1891,9 @@ ul {
 }
 
 .package-card {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
   min-width: 0;
   padding: 20px;
   border: 1px solid var(--color-border);
@@ -1947,6 +1950,63 @@ ul {
   font-weight: 650;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 同步进度条：紧跟卡片标题，进行中蓝色、成功绿色、失败红色。 */
+.package-sync {
+  margin: 10px 0 2px;
+}
+
+.package-sync-label {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  color: var(--color-muted);
+  font-size: 12px;
+  line-height: 1.4;
+
+  span:first-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.package-sync-track {
+  height: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--color-border);
+}
+
+.package-sync-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--color-primary);
+  transition:
+    width 0.3s ease,
+    background-color 0.2s ease;
+}
+
+.package-sync-succeeded {
+  .package-sync-label {
+    color: var(--color-success);
+  }
+
+  .package-sync-fill {
+    background: var(--color-success);
+  }
+}
+
+.package-sync-failed {
+  .package-sync-label {
+    color: var(--color-danger);
+  }
+
+  .package-sync-fill {
+    background: var(--color-danger);
+  }
 }
 
 .package-identity p {
@@ -2068,8 +2128,11 @@ ul {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-top: 18px;
-  padding-top: 12px;
+
+  // 卡片是 flex 列，auto 把整段挤到底部；有进度条的卡片也只是压缩上方空白，
+  // 不会让同排卡片的操作区高低不齐。padding-top 保证与上方内容的最小间距。
+  margin-top: auto;
+  padding-top: 18px;
   border-top: 1px solid var(--color-border-soft);
 }
 
@@ -4930,6 +4993,12 @@ code {
   color: var(--color-faint);
 }
 
+/* 检查项失败的红色变体：与 status-online 成对，用于「测试连接」这类需要
+   一眼区分通过与失败、且失败要引导修复的场景。 */
+.status-failed {
+  color: var(--color-danger);
+}
+
 .chip-self {
   margin-left: 6px;
   background: var(--color-primary-soft);
@@ -5169,4 +5238,131 @@ code {
   flex-wrap: wrap;
   gap: var(--spacing-xs);
   margin: var(--spacing-xs) 0 0 var(--spacing-lg);
+}
+
+/* ---------- 存储容量条：应用页头部的用量概览 ---------- */
+/* 三档色彩对应三种状态：正常为品牌色，接近上限转警示，超额转危险。
+   进度条宽度由内联 style 提供（数据驱动），这里只管外观。 */
+.storage-usage {
+  display: grid;
+  gap: var(--spacing-xs);
+  padding: var(--spacing-sm) var(--spacing-md);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background: var(--color-surface);
+}
+
+.storage-usage-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--spacing-sm);
+}
+
+.storage-usage-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-2);
+}
+
+.storage-usage-figure {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--spacing-xs);
+  font-size: 13px;
+  color: var(--color-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.storage-usage-percent {
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.storage-usage-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--color-surface-3);
+  overflow: hidden;
+}
+
+.storage-usage-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--color-primary);
+  transition: width 0.3s ease;
+}
+
+.storage-usage-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--color-faint);
+}
+
+/* 接近上限：转警示色，让管理员在触顶前有反应时间 */
+.storage-usage-warn .storage-usage-fill {
+  background: var(--color-warn);
+}
+
+.storage-usage-warn .storage-usage-percent {
+  color: var(--color-warn);
+}
+
+/* 已超额：转危险色，提示淘汰已开始 */
+.storage-usage-danger {
+  border-color: var(--color-danger-border);
+  background: var(--color-danger-bg);
+}
+
+.storage-usage-danger .storage-usage-fill {
+  background: var(--color-danger);
+}
+
+.storage-usage-danger .storage-usage-percent,
+.storage-usage-danger .storage-usage-hint {
+  color: var(--color-danger);
+}
+
+/* 本机留底：与 R2 那一段同处一个卡片，用细分隔线分开。
+   两者上限性质不同（R2 是配额、本机看磁盘），视觉上不并列成主次。 */
+.storage-local {
+  display: grid;
+  gap: var(--spacing-xs);
+  padding-top: var(--spacing-sm);
+  border-top: 1px dashed var(--color-border);
+}
+
+/* 本机占用用中性色而非主色：它不涉及配额危机，
+   用主色会让人误以为和上面那条同等紧要。 */
+.storage-local-fill {
+  background: var(--color-muted);
+}
+
+/* 进度条右侧的重试按钮：只在下载失败时出现。
+   做成紧凑的文字按钮而不是标准 .button：
+   它嵌在 12px 的标签行里，标准按钮会撑高整行、破坏卡片栅格。 */
+.package-sync-retry {
+  flex: none;
+  padding: 2px 10px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    opacity 0.15s ease;
+
+  /* 用 currentColor 继承父级的失败红：按钮与提示文字同色，
+     视觉上是一个整体，而不是两个各自表态的元素。 */
+  &:hover:not(:disabled) {
+    background: var(--color-danger-bg);
+  }
+
+  &:disabled {
+    cursor: default;
+    opacity: 0.6;
+  }
 }

@@ -393,6 +393,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/storage/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 当前租户的对象存储用量
+         * @description 返回已用容量、配额余量、按项目/环境/平台的分组明细，以及待同步与同步失败的数量。 租户由登录态决定，不接受请求参数——否则等于允许越权查别家公司的用量。 所有派生量（剩余额度、可上传数量）由服务端算好，前端只展示， 避免两处各实现一遍配额口径而产生漂移。
+         */
+        get: operations["getStorageUsage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/settings": {
         parameters: {
             query?: never;
@@ -411,6 +431,121 @@ export interface paths {
          */
         put: operations["updateSettings"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/settings/r2": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 读取 R2 对象存储配置
+         * @description 返回除密钥外的全部字段，密钥只以 secretConfigured 表达「配没配过」。
+         *     响应不含密钥明文，也不含密文：密文对前端无用（无法解密）， 而一旦进入响应体就会落到浏览器缓存、代理日志与抓包记录里。
+         */
+        get: operations["getR2Settings"];
+        /**
+         * 保存 R2 对象存储配置
+         * @description 整体覆盖保存，保存后立即热生效，无需重启进程。
+         *     changeSecret 的三种意图：
+         *     - false：沿用已有密钥，忽略 secret 入参（页面未点「替换」时的常态）
+         *     - true 且 secret 非空：换成新密钥
+         *     - true 且 secret 为空：清除密钥
+         *     用独立布尔而不是让空串兼任多种含义，否则无法区分「不想改」与「要删掉」。
+         */
+        put: operations["updateR2Settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/settings/r2/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 测试 R2 连通性
+         * @description 用已保存的配置做只读探测，不改配置、不上传、不删除。
+         *     三项分别对应一次真实故障，页面按项展示而不是笼统报「连接失败」：
+         *     - credentialsOk：密钥能否签名（错则上传下载全部 401）
+         *     - bucketOk：桶是否存在且可访问
+         *     - publicUrlOk：自定义域名能否真的取到对象——
+         *       这一项才防住「页面显示正常、用户下载 404」
+         */
+        post: operations["testR2Settings"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/settings/tunnel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 读取公网隧道状态（只读）
+         * @description 只展示状态，不提供配置编辑——隧道凭据在本机 ~/.cloudflared/ 下， 登录需浏览器人工授权，DNS 需去 Cloudflare 控制台改。 页面改配置但文件没改会造成不一致，因此这里只给查看与重启。
+         */
+        get: operations["getTunnelStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/settings/tunnel/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 深度检查隧道（读取真实连接器数）
+         * @description 执行 cloudflared tunnel info，约 1-2 秒。只读查询，挂读权限即可。
+         */
+        post: operations["checkTunnel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/settings/tunnel/restart": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 重启隧道服务
+         * @description 只调用 launchctl kickstart -k，不改配置。 重启期间公网会短暂中断，操作记入审计。
+         */
+        post: operations["restartTunnel"];
         delete?: never;
         options?: never;
         head?: never;
@@ -468,9 +603,49 @@ export interface paths {
         put?: never;
         /**
          * 外部系统一步式上传安装包（CI / 脚本调用）
-         * @description multipart/form-data，一次请求完成「写入暂存 + 解析 + 落盘 + 写库 + 生成地址」。 鉴权用 X-API-Key（在系统设置页获取），不依赖管理员登录态。 文本字段可省略：省略时用解析出的包信息补齐，再缺才用文件名兜底。
+         * @description 一步式 multipart，一次请求完成「写入暂存 + 解析 + 落盘 + 写库 + 生成地址」。 鉴权用 X-API-Key（在系统设置页获取），不依赖管理员登录态。 文本字段可省略：省略时用解析出的包信息补齐，再缺才用文件名兜底。 大包请改用 /open/builds/upload-ticket → PUT putUrl → /open/builds/stage-from-r2， 字节直传 R2，不受 Tunnel 请求体上限约束；两步链路与本接口共用同一套发布逻辑。
          */
         post: operations["openUploadBuild"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/open/builds/upload-ticket": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 外部系统直传 R2 第一步：签发预签名 PUT 票据
+         * @description 大包走三步直传，字节直接从调用方传到 R2，绕过 Cloudflare Tunnel 的 100 MB 请求体上限。 本步只传文件元信息，服务端校验项目归属并签发票据；PUT 时须原样带上返回的 header， Content-Length 由客户端按文件大小自动发送。票据有效期 1 小时。 一步式 multipart 的 /open/builds 仍保留给小包。
+         */
+        post: operations["openUploadTicket"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/open/builds/stage-from-r2": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 外部系统直传 R2 第三步：提交元信息并发布
+         * @description 调用方 PUT 完成后，用 uploadToken 调本接口。服务端校验对象存在且大小一致， 解析包元信息并写库，返回与页面上传完全一致的 Build。 包发布后后台会异步把对象拉回本机留底，进度与页面上传共用同一套字段。
+         */
+        post: operations["openStageFromR2"];
         delete?: never;
         options?: never;
         head?: never;
@@ -511,6 +686,66 @@ export interface paths {
          * @description 选文件时自动触发，对用户透明，不是两步发布。文件只上传这一次； 服务端写入 storage/tmp/{stageToken}.{origExt} 后同步解析， 解析失败、包损坏、超时只写入 warnings，接口恒返回 200。
          */
         post: operations["stageBuild"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/builds/upload-ticket": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 申请浏览器直传 R2 的预签名票据
+         * @description 用于超过 Cloudflare Tunnel 100 MB 请求体上限的大包。 返回预签名 PUT 地址与必需请求头，浏览器直接 PUT 到 R2，字节不经过本机； 上传成功后调 /builds/stage-from-r2 回拉并解析，再走原有 commit。 未启用 R2 时返回 400，前端应回落到 /builds/stage。
+         */
+        post: operations["issueUploadTicket"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/builds/stage-from-r2": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 回拉已直传到 R2 的对象并解析元信息
+         * @description 校验会话有效性、对象存在性与实际大小后，把对象读回本地暂存目录， 产出与 /builds/stage 完全一致的 StageResult（含 stageToken 与解析结果）。 大小不一致、对象缺失、会话过期都返回 400，前端应提示重新上传。
+         */
+        post: operations["stageFromR2"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/builds/upload-abort": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 放弃直传并清理 R2 临时对象
+         * @description 前端在改选文件、关闭页面或 PUT 失败时调用。不调用也会由会话过期清理兜底， 因此该接口失败不影响后续上传。
+         */
+        post: operations["abortUpload"];
         delete?: never;
         options?: never;
         head?: never;
@@ -575,6 +810,72 @@ export interface paths {
          * @description 按目标包定位分区与项目，返回同项目、同 appName、同 packageId、同平台、同上传者的其它包， 跨环境按上传时间倒序返回完整版本列表，供有项目读取权限的登录用户切换环境和选择历史版本。 includePlatforms=true 时同时返回其它平台的包；跨平台以同项目、同 appName、同上传者关联， 允许 Android 包名与 iOS Bundle ID 不同，同平台仍按 packageId 收敛。 字段经白名单收敛，不含相对路径、上传者或原始文件名。
          */
         get: operations["getBuildVersions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/builds/{id}/local-pull": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 重新把包从对象存储下载到本机
+         * @description 与 sync-to-r2 方向相反：那个把本机副本推上云端，这个把云端对象拉回本机。
+         *     用于失败后的主动重试。自动重试要等下一轮巡检（最长 2 小时）， 管理员看到红色失败提示时，若只能干等，这个提示就成了信息死路。
+         *     异步执行：整包可能上百 MB，同步等待会被 Cloudflare 的 100 秒代理超时切断。 响应立刻返回已置为重新排队的包，前端后续轮询 localPulledBytes 看进度。
+         *     不可重试的情况：对象不在桶里（非 synced）、本机已有副本、正在下载中。
+         */
+        post: operations["retryLocalPull"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/builds/{id}/sync-to-r2": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 把已被容量淘汰的包重新推回对象存储
+         * @description 本机是权威副本、R2 是可回收的缓存。包被容量淘汰后对象已离开桶， 下载会回落到本机流式（较慢）。调用本接口可用本机副本重建 R2 对象， 恢复 CDN 直链下载。
+         *     限定行为：仅允许 r2State=evicted 的包重推。synced 说明对象还在桶里， 重推纯属浪费带宽；pending 是上传流程的中间态，不该由这个入口介入。 已同步或已在后台同步时幂等受理，不报错——用户可能连点两次或页面状态过期。
+         *     返回 202 表示已受理，上传在后台进行；前端轮询 /builds/{id}/sync-progress 直到 state 变为 succeeded / failed。这样整包上传不会撞上 Cloudflare 的 100 秒代理超时。
+         *     同步失败条件（当场返回 400）：本机副本已丢失（本接口不做拉回， 没有别的字节来源）、记录缺少 r2Key（无法确定推到哪个对象名）。 后台上传失败只记日志，r2State 保持 evicted，可再次调用重试。
+         */
+        post: operations["syncBuildToR2"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/builds/{id}/sync-progress": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 查询一次「同步到 R2」的实时进度
+         * @description 重推是后台任务，本接口返回当前进度快照。state 为 running 时 bytes 持续增长； 终态保留 10 分钟后回落到 idle。前端据此在包卡片标题下画进度条： 失败红色、成功绿色。
+         */
+        get: operations["getSyncProgress"];
         put?: never;
         post?: never;
         delete?: never;
@@ -671,12 +972,32 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * 凭分享授权获取 iOS 在线安装清单
-         * @description 每次验证绑定单个版本的分享凭证、分区、有效期及撤销状态，不读取登录态。 仅支持 iOS IPA，PUBLIC_BASE_URL 必须为手机可信的 HTTPS 地址。 清单的 bundle-identifier 与 bundle-version 从原始 IPA 读取，不使用可编辑的展示字段。 清单中的 IPA 地址使用同一分享凭证，系统下载时仍会重新校验授权。 读取清单不增加下载次数；成功返回 XML plist，错误返回统一 JSON 外壳。
+         * 免登录获取 iOS 在线安装清单（Apple OTA plist）
+         * @description itms-services 协议拉取的就是这个 XML 清单，成功响应不套 JSON 外壳。 每次验证分享签名、分区、包 ID、有效期和撤销状态；缺失或无效凭证统一返回 404。 清单里的文件地址与本次凭证同源，因此撤销分享即同时失效。 清单元数据取原始 IPA 内的 Bundle ID 与构建号，不使用可编辑的展示字段； 非 iOS、基址不是 HTTPS 或 IPA 缺少 Bundle ID / 构建号时返回 400。
          */
         get: operations["getSharedIOSManifest"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/public/builds/{id}/download-count": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 给走 CDN 直链的分享下载补记一次计数
+         * @description 当分享页链接直接指向 R2 CDN 时，浏览器不再请求本站文件接口， 原本在那里的下载计数会丢失。前端点击直链时调用本接口补记。 仍须验证分享签名；计数失败不影响用户已经开始的下载。
+         */
+        post: operations["recordSharedDownload"];
         delete?: never;
         options?: never;
         head?: never;
@@ -718,6 +1039,62 @@ export interface components {
          * @enum {string}
          */
         WebhookProvider: "generic" | "feishu";
+        /** @description 公网隧道的只读状态。 */
+        TunnelStatus: {
+            /** @description 本机是否找到隧道配置文件。 */
+            configured: boolean;
+            /** @description 账号凭据 cert.pem 是否存在。为 false 时页面显示浏览器授权指引—— 那是换机器后的第一步，cloudflared 没有它无法启动。 */
+            authorized: boolean;
+            /** @description launchd 是否注册了隧道服务。 */
+            running: boolean;
+            /** @description 公网基址是否可达——用户真正关心的结果。 */
+            reachable: boolean;
+            /** @description 隧道 ID；未配置时为空。 */
+            tunnelId: string;
+            /** @description 对外访问基址（PUBLIC_BASE_URL）。 */
+            hostname: string;
+            /** @description 隧道的本地上游地址，如 http://localhost:10088。 */
+            upstream: string;
+            /** @description 活跃连接器数；-1 表示未执行深度检查。 */
+            connectors: number;
+            /** @description 面向管理员的简短说明。 */
+            message: string;
+        };
+        /** @description R2 通道的可见形态。**不含密钥明文，也不含密文**—— 页面只需要知道「配没配过」，因此用 secretConfigured 表达。 */
+        R2Config: {
+            /** @description Cloudflare 账号 ID（32 位十六进制）。非敏感。 */
+            accountId: string;
+            /** @description R2 访问密钥 ID。单独泄露无法签名，视为非敏感。 */
+            accessKeyId: string;
+            /** @description 桶名。 */
+            bucket: string;
+            /** @description 自定义域名，形如 https://download.example.com。 配置后下载直连 CDN 不经过本机；留空则用 R2 签名直链。 */
+            publicBaseUrl: string;
+            /** @description 密钥是否已配置。仅表达有无，不暴露内容。 */
+            secretConfigured: boolean;
+        };
+        /** @description 保存 R2 配置的请求体。secret 与 changeSecret 成对出现， 用独立布尔而不是让空串兼任「未改」与「删除」两种含义。 */
+        R2UpdateRequest: {
+            accountId: string;
+            accessKeyId: string;
+            bucket: string;
+            publicBaseUrl: string;
+            /** @description 新的 Secret Access Key；仅 changeSecret 为 true 时生效。 */
+            secret?: string;
+            /** @description false 沿用已有密钥并忽略 secret；true 且 secret 非空则替换； true 且 secret 为空则清除。 */
+            changeSecret: boolean;
+        };
+        /** @description 连通性测试结果。三项分开表达，页面据此给出可执行的修复建议， 而不是笼统的「连接失败」。 */
+        R2TestResult: {
+            /** @description 密钥能否完成签名与鉴权。失败通常意味着 key/secret 不匹配。 */
+            credentialsOk: boolean;
+            /** @description 桶是否存在且可访问。失败通常是桶名拼错或权限不足。 */
+            bucketOk: boolean;
+            /** @description 自定义域名能否取到对象。未配置该域名时恒为 false，不代表故障。 这一项防的是「页面显示正常、用户下载 404」。 */
+            publicUrlOk: boolean;
+            /** @description 汇总说明，含可据以行动的修复提示。 */
+            message: string;
+        };
         /** @description Webhook 配置。enabled=true 时 url 必填且必须是 http(s) 绝对地址； provider 省略时按 generic 处理。generic 的 secret 用于请求头 X-Dandelion-Signature； feishu 的 secret 为飞书机器人签名密钥，用于请求体 timestamp/sign。 飞书地址须为官方 HTTPS 自定义机器人地址，fields 必须包含 downloadPageUrl。 飞书机器人地址不能使用 generic 类型；保存时拒绝该组合，测试投递时返回 delivered=false。 */
         WebhookConfig: {
             provider?: components["schemas"]["WebhookProvider"];
@@ -1173,6 +1550,50 @@ export interface components {
             environment: components["schemas"]["Environment"];
             changelog?: string;
         };
+        /** @description 申请 R2 直传票据；页面与外部 API 共用 */
+        UploadTicketInput: {
+            /** @description 项目 key，用于构造带租户与项目归属的对象名 */
+            project: string;
+            /** @description 原始文件名，用于推导扩展名与下载展示名 */
+            fileName: string;
+            /**
+             * Format: int64
+             * @description 文件字节数，纳入签名，R2 会校验实际长度
+             */
+            size: number;
+            /** @description MIME 类型，纳入签名，PUT 时必须一致 */
+            contentType: string;
+        };
+        /** @description R2 预签名 PUT 票据 */
+        UploadTicket: {
+            /** @description 短期上传凭据，最后一步提交时用 */
+            uploadToken: string;
+            /**
+             * Format: uri
+             * @description 预签名 PUT 地址，字节直接传到这里，不经过应用服务器
+             */
+            putUrl: string;
+            /** @description PUT 时必须显式设置的请求头（参与签名）。Content-Length 也参与签名， 但由客户端按文件大小自动发送，不在此列表中——手动设置会被浏览器拒绝。 */
+            header: {
+                [key: string]: string;
+            };
+            /** @description 票据有效期（秒），过期需重新申请 */
+            expiresInSeconds: number;
+        };
+        /** @description 外部 API 直传的最后一步；只提交元信息，不传文件 */
+        OpenStageFromR2Input: {
+            /** @description 取票据时拿到的 uploadToken */
+            uploadToken: string;
+            /** @description 项目 key */
+            project: string;
+            environment: components["schemas"]["Environment"];
+            platform: components["schemas"]["Platform"];
+            appName?: string;
+            packageId?: string;
+            version?: string;
+            buildNumber?: string;
+            changelog?: string;
+        };
         /** @description 完整包 DTO；三个 URL 字段由服务端派生；对外地址携带单版本分享凭证，授权失效时为空 */
         Build: {
             /** Format: uuid */
@@ -1200,8 +1621,29 @@ export interface components {
              * @description 下载成功后才原子自增；起点 0、只增不减
              */
             downloadCount: number;
-            /** @description 相对路径 /d/{id}；唯一用途是前端 react-router 内部跳转，严禁用于二维码 / 复制 / 下载 */
+            /** @description 相对路径 /d/{id}，内部预览用（需登录）；无分享时的回退值 */
             downloadPagePath: string;
+            /** @description 带 shareToken 的相对路径 /d/{id}?shareToken=...，后台「下载页」按钮用它打开分享页（免登录）；分享失效时为空串 */
+            downloadSharePath: string;
+            /** @description 非空表示该版本被固定、永不参与容量淘汰（manual 为人工钉住）；空串表示可淘汰 */
+            pinKind: string;
+            /**
+             * @description 对象存储侧状态。synced 表示对象在桶里、下载走 CDN 直链； evicted 表示已被容量淘汰，此时 r2_key 仍保留供「同步到 R2」重推复用。 前端据此决定是否显示重推按钮。
+             * @enum {string}
+             */
+            r2State: "pending" | "synced" | "evicted" | "failed";
+            /**
+             * Format: int64
+             * @description 已下载到本机的字节数，配合 fileSize 可算进度百分比。 存数据库而不是只放内存：切换菜单、换标签页或刷新后仍需继续显示。
+             */
+            localPulledBytes: number;
+            /** @description 拉回失败的可读原因，失败时前端显示红字提示。 只有文案，不含堆栈或内部路径——它是给管理员的操作依据。 */
+            localError: string;
+            /**
+             * @description 本机留底状态。present 表示本机已归档，可回落本地流式下载； absent 表示尚无副本（直传刚完成，等待拉回）。 与 r2State 各自独立：一个包可以「R2 有本机没有」，也可以「本机有 R2 已淘汰」。
+             * @enum {string}
+             */
+            localState: "absent" | "pulling" | "present" | "failed";
             /** @description 有效分享的绝对地址，二维码与复制的唯一来源；分享失效时为空串 */
             downloadPageUrl: string;
             /** @description 有效分享的绝对文件地址，下载按钮的唯一来源；分享失效时为空串 */
@@ -1247,11 +1689,16 @@ export interface components {
             downloadPageUrl: string;
             /**
              * Format: uri
-             * @description 绝对地址，下载按钮的唯一来源
+             * @description 本站文件接口地址；没有 CDN 直链时下载按钮回落到它
              */
             downloadFileUrl: string;
             /** @description iOS 的 itms-services 安装地址，嵌套同凭证的 HTTPS 安装清单；未启用 HTTPS 或非 iOS 时为空串 */
             iosInstallUrl?: string;
+            /**
+             * Format: uri
+             * @description 对象已同步到 R2 且配置了公开域名时的 CDN 直链；为空表示走 downloadFileUrl
+             */
+            downloadDirectUrl: string;
             /**
              * Format: date-time
              * @description ISO 8601 UTC
@@ -1294,6 +1741,84 @@ export interface components {
             environment: components["schemas"]["Environment"];
             /** @description 实际生效的平台筛选，未筛选时为 all */
             platform: string;
+        };
+        /** @description 一次后台「同步到 R2」的进度快照 */
+        SyncProgress: {
+            /**
+             * @description idle 表示没有进行中的同步，终态保留 10 分钟后回落到 idle
+             * @enum {string}
+             */
+            state: "idle" | "running" | "succeeded" | "failed";
+            /**
+             * Format: int64
+             * @description 已上传字节数
+             */
+            bytes: number;
+            /**
+             * Format: int64
+             * @description 总字节数；idle 时为 0
+             */
+            total: number;
+            /** @description 失败原因；其它状态为空串 */
+            error: string;
+        };
+        /** @description 当前租户的对象存储用量视图；派生量全部由服务端算好 */
+        StorageUsage: {
+            /**
+             * Format: int64
+             * @description 已占用的对象存储字节数
+             */
+            usedBytes: number;
+            /**
+             * Format: int64
+             * @description 配额上限，当前为 9 GiB（给 10GB 免费额度留抖动余量）
+             */
+            quotaBytes: number;
+            /**
+             * Format: int64
+             * @description 剩余额度；已超额时为 0，不返回负数
+             */
+            freeBytes: number;
+            /** @description 按现有包的平均体积估算还能上传几个；无历史包时为 0 */
+            estimatedUploads: number;
+            /** @description 记录总数，含已淘汰、不在对象存储里的 */
+            buildCount: number;
+            /** @description 仍占用对象存储的包数，即参与配额竞争的数量 */
+            r2BuildCount: number;
+            /** @description 版本数上限，每个租户 66 个 */
+            maxVersions: number;
+            /** @description 还能再保留几个版本 */
+            remainingVersions: number;
+            /** @description 尚未同步到对象存储的包数 */
+            pendingCount: number;
+            /** @description 同步失败的包数，需要人工关注 */
+            failedCount: number;
+            /**
+             * Format: int64
+             * @description 本机已归档包的字节总和，只统计 localState=present 的记录。 不能累加 file_size：直传包的记录里有大小，但字节只在 R2、本机没有文件， 按状态过滤才与磁盘实际占用对得上。
+             */
+            localBytes: number;
+            /** @description 本机已归档的包数 */
+            localBuilds: number;
+            /** @description 本机尚无副本的包数（等待拉回或拉回失败） */
+            localMissing: number;
+            /**
+             * Format: int64
+             * @description 存储所在磁盘的可用字节；查询失败时为 0，前端据此隐藏本机那一段， 而不是显示一个会让人以为磁盘满了的 0。
+             */
+            diskFreeBytes: number;
+            /** @description 按项目/环境/平台分组，占用从大到小排序 */
+            groups: components["schemas"]["StorageUsageGroup"][];
+        };
+        /** @description 一行分组用量 */
+        StorageUsageGroup: {
+            projectKey: string;
+            environment: string;
+            platform: string;
+            /** @description 该组内仍占用对象存储的包数 */
+            buildCount: number;
+            /** Format: int64 */
+            r2Bytes: number;
         };
         HealthStatus: {
             status: string;
@@ -1458,7 +1983,7 @@ export interface components {
                 "application/json": components["schemas"]["ErrorResponse"];
             };
         };
-        /** @description 超过 200 MB 单包上限 */
+        /** @description 超过 300 MB 单包上限 */
         TooLarge: {
             headers: {
                 [name: string]: unknown;
@@ -2542,6 +3067,29 @@ export interface operations {
             403: components["responses"]["Forbidden"];
         };
     };
+    getStorageUsage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 用量统计 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        code: number;
+                        data: components["schemas"]["StorageUsage"];
+                    };
+                };
+            };
+        };
+    };
     getSettings: {
         parameters: {
             query?: never;
@@ -2589,6 +3137,157 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             500: components["responses"]["InternalError"];
+        };
+    };
+    getR2Settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 当前 R2 配置 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        code: number;
+                        data: components["schemas"]["R2Config"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    updateR2Settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["R2UpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description 保存后的配置 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        code: number;
+                        data: components["schemas"]["R2Config"];
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    testR2Settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 测试结果（目标不可达也返回 200，用各布尔项表达） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        code: number;
+                        data: components["schemas"]["R2TestResult"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    getTunnelStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 隧道状态 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        code: number;
+                        data: components["schemas"]["TunnelStatus"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    checkTunnel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 含连接器数的隧道状态 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        code: number;
+                        data: components["schemas"]["TunnelStatus"];
+                    };
+                };
+            };
+        };
+    };
+    restartTunnel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 重启后的隧道状态 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        code: number;
+                        data: components["schemas"]["TunnelStatus"];
+                    };
+                };
+            };
+            403: components["responses"]["Forbidden"];
         };
     };
     testWebhook: {
@@ -2653,7 +3352,7 @@ export interface operations {
                 "multipart/form-data": {
                     /**
                      * Format: binary
-                     * @description .apk / .ipa / .hap，单包上限 200 MB
+                     * @description .apk / .ipa / .hap，单包上限 300 MB
                      */
                     file: string;
                     /** @description 项目 key */
@@ -2681,6 +3380,64 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             413: components["responses"]["TooLarge"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    openUploadTicket: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UploadTicketInput"];
+            };
+        };
+        responses: {
+            /** @description 票据签发成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"] & {
+                        data: components["schemas"]["UploadTicket"];
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    openStageFromR2: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OpenStageFromR2Input"];
+            };
+        };
+        responses: {
+            /** @description 发布成功，返回完整 Build */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BuildResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             500: components["responses"]["InternalError"];
         };
     };
@@ -2732,7 +3489,7 @@ export interface operations {
                 "multipart/form-data": {
                     /**
                      * Format: binary
-                     * @description 仅接受 .apk / .ipa，单包上限 200 MB
+                     * @description 仅接受 .apk / .ipa，单包上限 300 MB
                      */
                     file: string;
                 };
@@ -2752,6 +3509,88 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             413: components["responses"]["TooLarge"];
             500: components["responses"]["InternalError"];
+        };
+    };
+    issueUploadTicket: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UploadTicketInput"];
+            };
+        };
+        responses: {
+            /** @description 票据签发成功 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"] & {
+                        data: components["schemas"]["UploadTicket"];
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    stageFromR2: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    uploadToken: string;
+                };
+            };
+        };
+        responses: {
+            /** @description 回拉并解析完成（解析成败都成功） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StageResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    abortUpload: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    uploadToken: string;
+                };
+            };
+        };
+        responses: {
+            /** @description 已清理 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
         };
     };
     listBuilds: {
@@ -2927,6 +3766,118 @@ export interface operations {
             500: components["responses"]["InternalError"];
         };
     };
+    retryLocalPull: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已受理并重新排队 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        code: number;
+                        data: components["schemas"]["Build"];
+                    };
+                };
+            };
+            /** @description 状态不允许重试（不在 R2 / 已有副本 / 正在下载） */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 包不存在或无权访问 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    syncBuildToR2: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 包 id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已受理，后台上传中（或本来已同步） */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        code: number;
+                        data: components["schemas"]["Build"];
+                    };
+                };
+            };
+            /** @description 状态不允许重推，或本机副本已丢失 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 包不存在或无权访问 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getSyncProgress: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 包 id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 进度快照 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        code: number;
+                        data: components["schemas"]["SyncProgress"];
+                    };
+                };
+            };
+            /** @description 包不存在或无权访问 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     downloadBuildFile: {
         parameters: {
             query?: never;
@@ -3057,9 +4008,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Apple OTA 安装清单；Cache-Control 为 private, no-store */
+            /** @description Apple 安装清单 */
             200: {
                 headers: {
+                    /** @example application/xml; charset=utf-8 */
+                    "Content-Type"?: string;
+                    /** @example inline; filename="manifest.plist" */
+                    "Content-Disposition"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -3068,7 +4023,28 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             404: components["responses"]["NotFound"];
-            500: components["responses"]["InternalError"];
+        };
+    };
+    recordSharedDownload: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 包稳定唯一标识 */
+                id: components["parameters"]["BuildId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已记录 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: components["responses"]["NotFound"];
         };
     };
     health: {
