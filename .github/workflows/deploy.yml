@@ -24,8 +24,11 @@ jobs:
     timeout-minutes: 15
     # runner 由 launchd 拉起，默认 PATH 只有 /usr/bin:/bin，
     # 找不到 brew 装的 go 与 node——不显式给出，第一步 make 就会 command not found。
+    # NODE_OPTIONS 必须清空：从带注入的终端启动 runner 时，vite 的 rm 会被外部 shim 拦下，
+    # 构建以「safe-delete」错误告终；清空后构建与在普通终端里执行完全一致。
     env:
       PATH: /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+      NODE_OPTIONS: ""
     steps:
       - name: 同步到最新提交
         # server/public/index.html 是被跟踪的构建产物，每次 make build 都会改写它；
