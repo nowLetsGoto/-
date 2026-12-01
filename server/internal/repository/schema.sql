@@ -556,11 +556,24 @@ END $$;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_team_projects_tenant_key
   ON team.projects (coalesce(tenant_id, '00000000-0000-0000-0000-000000000000'::uuid), key);
 
--- 审计日志只有团队分区需要归属维度：单人分区天然以物理表隔离，没有公司/团队概念。
+-- 审计日志的归属维度：两个分区都加，而不是只给团队分区。
+--
+-- 为什么单人分区也要：审计写入只有一份 INSERT，列名写死包含 tenant_id
+-- （见 repository/audit），只给 team 加列会让单人模式的每一次审计都报
+-- 42703「column tenant_id does not exist」——实测日志里每次建项目/传包都在失败，
+-- 而业务请求照常成功，所以不易被发现。单人分区这一列必然为空，
+-- 但两套表同构比省一列更重要：同构才能共用一份 SQL。
 -- team_id 不加外键——日志的归属是"当时"的事实，团队删除后历史仍要可读。
-ALTER TABLE team.audit_logs ADD COLUMN IF NOT EXISTS tenant_id UUID;
-ALTER TABLE team.audit_logs ADD COLUMN IF NOT EXISTS team_id UUID;
-CREATE INDEX IF NOT EXISTS idx_team_audit_tenant ON team.audit_logs (tenant_id, created_at DESC);
+DO $$
+DECLARE
+  s TEXT;
+BEGIN
+  FOREACH s IN ARRAY ARRAY['team', 'solo'] LOOP
+    EXECUTE format('ALTER TABLE %I.audit_logs ADD COLUMN IF NOT EXISTS tenant_id UUID', s);
+    EXECUTE format('ALTER TABLE %I.audit_logs ADD COLUMN IF NOT EXISTS team_id UUID', s);
+    EXECUTE format('CREATE INDEX IF NOT EXISTS idx_%I_audit_tenant ON %I.audit_logs (tenant_id, created_at DESC)', s, s);
+  END LOOP;
+END $$;
 
 -- ---------------------------------------------------------------------------
 -- 五 · 项目协作关系：只属于团队分区
