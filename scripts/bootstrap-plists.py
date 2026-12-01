@@ -165,11 +165,11 @@ def build_keepawake():
 
 
 def is_current(path, expected):
-    """判断已有 plist 是否已经指向本机正确路径。
+    """判断已有 plist 是否与本次生成的配置完全一致。
 
-    比较三处与机器绑定的值，任一不符就重写：
+    比较三处，任一不符就重写：
       - ProgramArguments：可执行文件位置（换机器必变）
-      - STORAGE_DIR：数据目录（若该服务有此项）
+      - EnvironmentVariables：整份环境（见下方注释，必须整体比对）
       - Standard*Path：日志目录
 
     日志路径必须一起比：只看前两项会漏掉「数据已移出桌面、日志还在桌面」
@@ -185,11 +185,12 @@ def is_current(path, expected):
     if existing.get("ProgramArguments") != expected.get("ProgramArguments"):
         return False
 
-    want = expected.get("EnvironmentVariables", {}).get("STORAGE_DIR")
-    if want is not None:
-        got = existing.get("EnvironmentVariables", {}).get("STORAGE_DIR")
-        if got != want:
-            return False
+    # 环境变量必须整体比对，不能只挑 STORAGE_DIR。
+    # plist 把 .env 的值内联在文件里，launchd 启动时读的是这份副本而不是 .env；
+    # 只比数据目录的话，轮换 AUTH_SECRET 后 plist 仍是旧密钥，
+    # 生产模式下服务会以「必须配置随机长串」直接拒绝启动，且看不出问题出在 plist。
+    if existing.get("EnvironmentVariables", {}) != expected.get("EnvironmentVariables", {}):
+        return False
 
     for key in ("StandardOutPath", "StandardErrorPath"):
         if existing.get(key) != expected.get(key):

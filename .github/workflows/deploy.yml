@@ -1,0 +1,46 @@
+# deploy.yml · 合并到 main 即部署到本机。
+# 职责：由本机的自建 runner 执行「还原构建产物 → 快进 → 构建 → 重启 → 健康检查」。
+# 输入：push 到 main（或手动 workflow_dispatch 重跑）；runner 标签 self-hosted/macos/dandelion。
+# 输出：~/dandelion-runtime/dandelion 换成新版本，公网立即生效；日志留在 runner 里可回看。
+# 边界：不跑测试与 lint——那些属于合并前的事，部署只负责把已验证的提交送上线；
+#       也不 checkout：部署对象是本机唯一那份签出，runner 自己的 workspace 只是临时副本。
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  # 排障时手动重跑，不必为了触发而空提交一次。
+  workflow_dispatch:
+
+# 同一时刻只允许一个部署：后到的排队而不是取消前者，
+# 否则构建被打断会留下「新前端 + 旧二进制」的半成品状态。
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, macos, dandelion]
+    timeout-minutes: 15
+    # runner 由 launchd 拉起，默认 PATH 只有 /usr/bin:/bin，
+    # 找不到 brew 装的 go 与 node——不显式给出，第一步 make 就会 command not found。
+    env:
+      PATH: /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+    steps:
+      - name: 同步到最新提交
+        # server/public/index.html 是被跟踪的构建产物，每次 make build 都会改写它；
+        # 不先还原，后续 pull 会因「本地改动会被覆盖」直接失败——第二次部署必挂。
+        run: |
+          cd "$HOME/Projects/dandelion"
+          git checkout -- server/public/index.html
+          git pull --ff-only
+          echo "部署提交：$(git rev-parse --short HEAD)"
+
+      - name: 构建并重启服务
+        run: |
+          cd "$HOME/Projects/dandelion"
+          make deploy
+
+      - name: 健康检查
+        # 服务重启有秒级窗口，重试而不是立即失败，避免把正常抖动记成部署失败。
+        run: curl -fsS --retry 5 --retry-delay 2 --retry-connrefused http://127.0.0.1:10088/healthz

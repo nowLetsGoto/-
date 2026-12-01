@@ -7,7 +7,7 @@
 -include .env
 export DATABASE_URL PUBLIC_BASE_URL PORT HOST STORAGE_DIR MAX_UPLOAD_MB GO_ENV VITE_API_BASE ADMIN_USERNAME ADMIN_PASSWORD AUTH_SECRET R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_BUCKET R2_PUBLIC_BASE_URL
 
-.PHONY: gen\:api dev dev-web build deploy auto-deploy install-autodeploy uninstall-autodeploy test lint up down
+.PHONY: gen\:api dev dev-web build deploy test lint up down
 
 # 契约变更时重生成前端类型；生成物入库，前端 dev 不需要 Go、后端 build 不需要 Node。
 gen\:api:
@@ -41,18 +41,6 @@ deploy:
 	else \
 		echo "后台服务未安装（跳过重启）。需要常驻请执行：bash scripts/install-autostart.sh"; \
 	fi
-
-# 自动部署：轮询 GitHub origin/main，有更新则构建并重启本机常驻服务。
-# 与 launchd 定时任务调用同一脚本；手动执行可立即验证一次判定结果。
-auto-deploy:
-	@bash scripts/auto-deploy.sh
-
-# 安装/卸载 launchd 定时任务（每 5 分钟轮询一次 origin/main）。
-install-autodeploy:
-	@bash scripts/install-autodeploy.sh
-
-uninstall-autodeploy:
-	@bash scripts/install-autodeploy.sh --uninstall
 
 test:
 	cd server && go test ./...
