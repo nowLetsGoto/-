@@ -12,6 +12,9 @@ bin/
 server/public/*
 !server/public/index.html
 
+# tsc -b 的增量缓存：每次构建都会重写，不入库。
+*.tsbuildinfo
+
 # 运行时数据目录（含 tmp 暂存与 uploads 正式包），不入库。
 /storage/
 
