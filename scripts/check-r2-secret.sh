@@ -55,8 +55,10 @@ if [[ ${USE_BUILD} -eq 1 ]]; then
     echo "未找到 ${BIN}；先去掉 --use-build 用源码运行。" >&2
     exit 1
   fi
-  exec "${BIN}" r2check "${ARGS[@]}"
+  # macOS 自带 bash 3.2：set -u 下展开空数组会报 unbound variable，
+  # 用 ${ARGS[@]+...} 的形式只在非空时展开（r2check 不带参数是常态）。
+  exec "${BIN}" r2check ${ARGS[@]+"${ARGS[@]}"}
 fi
 
 cd "${ROOT}/server"
-exec go run ./cmd/server r2check "${ARGS[@]}"
+exec go run ./cmd/server r2check ${ARGS[@]+"${ARGS[@]}"}
