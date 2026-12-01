@@ -310,6 +310,9 @@ const (
 	RouteSharedBuild         = APIPrefix + "/public/builds/{id}"
 	RouteSharedBuildVersions = APIPrefix + "/public/builds/{id}/versions"
 	RouteSharedBuildFile     = APIPrefix + "/public/builds/{id}/file"
+	// RouteSharedBuildManifest 是 Apple OTA 安装清单，iOS 在线安装的唯一入口。
+	// 与文件接口共用分享凭证，校验失败同样返回 404；它不是 JSON 接口。
+	RouteSharedBuildManifest = APIPrefix + "/public/builds/{id}/manifest.plist"
 	// RouteSharedDownloadCount 记录一次分享页直链下载，用于浏览器绕过本站中转时补计数。
 	RouteSharedDownloadCount = APIPrefix + "/public/builds/{id}/download-count"
 	RouteHealth              = "/healthz"
@@ -362,7 +365,7 @@ var APIRoutes = []string{
 	RoutePeople, RoutePersonByID, RouteTeams, RouteTeamByID,
 	RoutePermissions, RouteMenus, RouteRoles, RouteRoleByID,
 	RouteSettings, RouteSettingsR2, RouteSettingsR2Test, RouteSettingsTunnel, RouteSettingsTunnelCheck, RouteSettingsTunnelRestart, RouteWebhookTest, RouteAPIKeyRotate, RouteOpenBuilds, RouteOpenUploadTicket, RouteOpenStageFromR2, RouteStorageUsage,
-	RouteStage, RouteUploadTicket, RouteStageFromR2, RouteUploadAbort, RouteBuilds, RouteBuildByID, RouteBuildVersions, RouteBuildFile, RouteBuildSyncToR2, RouteBuildLocalPull, RouteBuildSyncProgress, RouteSharedBuild, RouteSharedBuildVersions, RouteSharedBuildFile, RouteSharedDownloadCount, RouteHealth,
+	RouteStage, RouteUploadTicket, RouteStageFromR2, RouteUploadAbort, RouteBuilds, RouteBuildByID, RouteBuildVersions, RouteBuildFile, RouteBuildSyncToR2, RouteBuildLocalPull, RouteBuildSyncProgress, RouteSharedBuild, RouteSharedBuildVersions, RouteSharedBuildFile, RouteSharedBuildManifest, RouteSharedDownloadCount, RouteHealth,
 }
 
 // Webhook 可推送字段的键：与 api/openapi.yaml 的 x-webhook-fields 键集合一致。
@@ -1277,7 +1280,7 @@ func NormalizeHTTPURL(raw string) (string, error) {
 
 var errInvalidHTTPURL = errors.New("必须是 http:// 或 https:// 开头的绝对地址")
 
-// Build 是完整包 DTO；三个 URL 字段由 service.buildURLs 填充，repository 映射时留空。
+// Build 是完整包 DTO；下载及 iOS 安装地址由 service.buildURLs 填充，repository 映射时留空。
 type Build struct {
 	ID          string `json:"id"`
 	Environment string `json:"environment"`
@@ -1306,6 +1309,10 @@ type Build struct {
 	DownloadPagePath string `json:"downloadPagePath"`
 	DownloadPageURL  string `json:"downloadPageUrl"`
 	DownloadFileURL  string `json:"downloadFileUrl"`
+	// IOSInstallURL 是 itms-services 安装地址，嵌套同凭证的 HTTPS 安装清单。
+	// 只有 iOS、有效分享且 PUBLIC_BASE_URL 为 HTTPS 时才有值；其余为空串，
+	// 前端据此回退成「下载 IPA 文件」，不假装能在线安装。
+	IOSInstallURL string `json:"iosInstallUrl"`
 	// DownloadSharePath 是带分享凭证的相对路径，供后台「下载页」按钮做 SPA 跳转。
 	// 与 DownloadPagePath 只差 query：后者是内部预览（需登录），前者打开对外
 	// 分享页（免登录），符合运营人员点按钮的预期。无有效分享时为空串。
@@ -1349,6 +1356,8 @@ type SharedBuild struct {
 	DownloadPagePath string `json:"downloadPagePath"`
 	DownloadPageURL  string `json:"downloadPageUrl"`
 	DownloadFileURL  string `json:"downloadFileUrl"`
+	// IOSInstallURL 是 itms-services 安装地址；非 iOS、无有效分享或基址非 HTTPS 时为空串。
+	IOSInstallURL string `json:"iosInstallUrl"`
 	// DownloadDirectURL 是对象已同步到 R2 且配置了公开域名时的 CDN 直链。
 	// 分享页优先用它下载，跳过本站 302 中转；为空则回落到 DownloadFileURL。
 	DownloadDirectURL string `json:"downloadDirectUrl"`

@@ -1890,7 +1890,7 @@ paths:
       security:
         - bearerAuth: []
       operationId: downloadBuildFile
-      summary: 下载原始包文件（唯一不套 JSON 的成功响应）
+      summary: 下载原始包文件（成功响应不套 JSON）
       description: >
         io.Copy 成功完成且写出字节等于 Content-Length 之后才原子 +1 下载次数；
         404、路径非法、文件缺失、客户端中断、copy 出错、字节不足一律不计数。
@@ -2025,6 +2025,42 @@ paths:
               schema:
                 type: string
                 format: binary
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /public/builds/{id}/manifest.plist:
+    get:
+      operationId: getSharedIOSManifest
+      summary: 免登录获取 iOS 在线安装清单（Apple OTA plist）
+      description: >
+        itms-services 协议拉取的就是这个 XML 清单，成功响应不套 JSON 外壳。
+        每次验证分享签名、分区、包 ID、有效期和撤销状态；缺失或无效凭证统一返回 404。
+        清单里的文件地址与本次凭证同源，因此撤销分享即同时失效。
+        清单元数据取原始 IPA 内的 Bundle ID 与构建号，不使用可编辑的展示字段；
+        非 iOS、基址不是 HTTPS 或 IPA 缺少 Bundle ID / 构建号时返回 400。
+      security:
+        - shareHeader: []
+        - shareQuery: []
+      parameters:
+        - $ref: '#/components/parameters/BuildId'
+      responses:
+        '200':
+          description: Apple 安装清单
+          headers:
+            Content-Type:
+              schema:
+                type: string
+              example: application/xml; charset=utf-8
+            Content-Disposition:
+              schema:
+                type: string
+              example: inline; filename="manifest.plist"
+          content:
+            application/xml:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '404':
           $ref: '#/components/responses/NotFound'
 
@@ -2285,6 +2321,7 @@ components:
         provider 省略时按 generic 处理。generic 的 secret 用于请求头 X-Dandelion-Signature；
         feishu 的 secret 为飞书机器人签名密钥，用于请求体 timestamp/sign。
         飞书地址须为官方 HTTPS 自定义机器人地址，fields 必须包含 downloadPageUrl。
+        飞书机器人地址不能使用 generic 类型；保存时拒绝该组合，测试投递时返回 delivered=false。
       additionalProperties: false
       required: [enabled, url, secret, fields]
       properties:
@@ -3392,6 +3429,9 @@ components:
         downloadFileUrl:
           type: string
           description: 有效分享的绝对文件地址，下载按钮的唯一来源；分享失效时为空串
+        iosInstallUrl:
+          type: string
+          description: iOS 的 itms-services 安装地址，仅有效分享且 PUBLIC_BASE_URL 为 HTTPS 时提供；其它情况为空串
         createdAt:
           type: string
           format: date-time
@@ -3463,6 +3503,9 @@ components:
           type: string
           format: uri
           description: 本站文件接口地址；没有 CDN 直链时下载按钮回落到它
+        iosInstallUrl:
+          type: string
+          description: iOS 的 itms-services 安装地址，嵌套同凭证的 HTTPS 安装清单；未启用 HTTPS 或非 iOS 时为空串
         downloadDirectUrl:
           type: string
           format: uri

@@ -892,7 +892,7 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * 下载原始包文件（唯一不套 JSON 的成功响应）
+         * 下载原始包文件（成功响应不套 JSON）
          * @description io.Copy 成功完成且写出字节等于 Content-Length 之后才原子 +1 下载次数； 404、路径非法、文件缺失、客户端中断、copy 出错、字节不足一律不计数。
          */
         get: operations["downloadBuildFile"];
@@ -956,6 +956,26 @@ export interface paths {
          * @description 每次验证分享签名、分区、包 ID、有效期和撤销状态；缺失或无效凭证统一返回 404。 浏览器直接下载使用 shareToken 查询参数，禁止用登录令牌或 API Key 替代。 io.Copy 成功完成且写出字节等于 Content-Length 之后才原子 +1 下载次数； 404、路径非法、文件缺失、客户端中断、copy 出错、字节不足一律不计数。
          */
         get: operations["downloadSharedBuildFile"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/public/builds/{id}/manifest.plist": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 免登录获取 iOS 在线安装清单（Apple OTA plist）
+         * @description itms-services 协议拉取的就是这个 XML 清单，成功响应不套 JSON 外壳。 每次验证分享签名、分区、包 ID、有效期和撤销状态；缺失或无效凭证统一返回 404。 清单里的文件地址与本次凭证同源，因此撤销分享即同时失效。 清单元数据取原始 IPA 内的 Bundle ID 与构建号，不使用可编辑的展示字段； 非 iOS、基址不是 HTTPS 或 IPA 缺少 Bundle ID / 构建号时返回 400。
+         */
+        get: operations["getSharedIOSManifest"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1075,7 +1095,7 @@ export interface components {
             /** @description 汇总说明，含可据以行动的修复提示。 */
             message: string;
         };
-        /** @description Webhook 配置。enabled=true 时 url 必填且必须是 http(s) 绝对地址； provider 省略时按 generic 处理。generic 的 secret 用于请求头 X-Dandelion-Signature； feishu 的 secret 为飞书机器人签名密钥，用于请求体 timestamp/sign。 飞书地址须为官方 HTTPS 自定义机器人地址，fields 必须包含 downloadPageUrl。 */
+        /** @description Webhook 配置。enabled=true 时 url 必填且必须是 http(s) 绝对地址； provider 省略时按 generic 处理。generic 的 secret 用于请求头 X-Dandelion-Signature； feishu 的 secret 为飞书机器人签名密钥，用于请求体 timestamp/sign。 飞书地址须为官方 HTTPS 自定义机器人地址，fields 必须包含 downloadPageUrl。 飞书机器人地址不能使用 generic 类型；保存时拒绝该组合，测试投递时返回 delivered=false。 */
         WebhookConfig: {
             provider?: components["schemas"]["WebhookProvider"];
             enabled: boolean;
@@ -1628,6 +1648,8 @@ export interface components {
             downloadPageUrl: string;
             /** @description 有效分享的绝对文件地址，下载按钮的唯一来源；分享失效时为空串 */
             downloadFileUrl: string;
+            /** @description iOS 的 itms-services 安装地址，仅有效分享且 PUBLIC_BASE_URL 为 HTTPS 时提供；其它情况为空串 */
+            iosInstallUrl?: string;
             /**
              * Format: date-time
              * @description ISO 8601 UTC
@@ -1670,6 +1692,8 @@ export interface components {
              * @description 本站文件接口地址；没有 CDN 直链时下载按钮回落到它
              */
             downloadFileUrl: string;
+            /** @description iOS 的 itms-services 安装地址，嵌套同凭证的 HTTPS 安装清单；未启用 HTTPS 或非 iOS 时为空串 */
+            iosInstallUrl?: string;
             /**
              * Format: uri
              * @description 对象已同步到 R2 且配置了公开域名时的 CDN 直链；为空表示走 downloadFileUrl
@@ -3969,6 +3993,35 @@ export interface operations {
                     "application/octet-stream": string;
                 };
             };
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getSharedIOSManifest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 包稳定唯一标识 */
+                id: components["parameters"]["BuildId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Apple 安装清单 */
+            200: {
+                headers: {
+                    /** @example application/xml; charset=utf-8 */
+                    "Content-Type"?: string;
+                    /** @example inline; filename="manifest.plist" */
+                    "Content-Disposition"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/xml": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
             404: components["responses"]["NotFound"];
         };
     };

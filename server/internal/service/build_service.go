@@ -478,9 +478,26 @@ func (s *BuildService) buildURLs(id, token string) (pagePath, sharePath, pageURL
 
 func (s *BuildService) fillURLs(b *contract.Build, token string) {
 	b.DownloadPagePath, b.DownloadSharePath, b.DownloadPageURL, b.DownloadFileURL = s.buildURLs(b.ID, token)
+	b.IOSInstallURL = s.iosInstallURL(b, token)
 }
 
-// List 返回该项目的按时间倒序列表，空结果为空数组；统一填充三个 URL 字段。
+// iosInstallURL 签发 Apple OTA 安装入口，与下载地址共用同一份分享凭证。
+//
+// 只有三个条件同时成立才有值：包是 iOS、分享凭证有效、基址是 HTTPS。
+// iOS 只接受 HTTPS 清单，HTTP 基址签出来的地址装不上，因此宁可留空让前端
+// 回退成「下载 IPA 文件」，也不给一个点了没反应的按钮。
+func (s *BuildService) iosInstallURL(b *contract.Build, token string) string {
+	if b.Platform != contract.PlatformIOS || token == "" ||
+		!strings.HasPrefix(s.cfg.PublicBaseURL, "https://") {
+		return ""
+	}
+	manifest := strings.TrimRight(s.cfg.PublicBaseURL, "/") +
+		strings.Replace(contract.RouteSharedBuildManifest, "{id}", b.ID, 1) +
+		"?" + url.Values{"shareToken": {token}}.Encode()
+	return "itms-services://?action=download-manifest&url=" + url.QueryEscape(manifest)
+}
+
+// List 返回该项目的按时间倒序列表，空结果为空数组；统一填充下载与安装地址。
 // 分区由 identity 决定：单人只可能看到自己分区里的包，团队看到团队分区。
 // owner 一并下传：单人分区的仓储会把它变成 SQL 条件，隔离不只依赖这次 resolveProject。
 func (s *BuildService) List(ctx context.Context, q contract.ListQuery, identity contract.Identity) (contract.ListResult, error) {

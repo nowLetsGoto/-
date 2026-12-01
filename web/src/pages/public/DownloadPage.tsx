@@ -217,7 +217,10 @@ function DownloadLink({
   onClick: (event: MouseEvent<HTMLAnchorElement>) => void;
 }): JSX.Element {
   // 同步到 R2 且配了公开域名时直接下载 CDN；否则回落本站文件接口（会即时签名）。
-  const href = build.downloadDirectUrl || build.downloadFileUrl;
+  const fileUrl = build.downloadDirectUrl || build.downloadFileUrl;
+  // iOS 配了在线安装地址时点的是 itms-services，装不了才退回文件下载。
+  const installUrl = build.iosInstallUrl ?? '';
+  const href = installUrl || fileUrl;
   return (
     <a
       className={`download-install${disabled ? ' is-disabled' : ''}`}
@@ -233,10 +236,14 @@ function DownloadLink({
         {!href
           ? '分享暂不可用'
           : disabled
-            ? '正在准备下载…'
-            : build.platform === 'ios'
-              ? '下载 IPA 文件'
-              : '下载安装'}
+            ? installUrl
+              ? '正在唤起安装…'
+              : '正在准备下载…'
+            : installUrl
+              ? '安装 iOS 应用'
+              : build.platform === 'ios'
+                ? '下载 IPA 文件'
+                : '下载安装'}
       </span>
       <small>{formatBytes(build.fileSize)}</small>
     </a>
@@ -803,7 +810,13 @@ export function DownloadPage(): JSX.Element {
                       {selectedBuild.version} · Build {selectedBuild.buildNumber || '—'}
                     </span>
                   </div>
-                  <p className="download-qr-caption">使用手机浏览器扫码打开</p>
+                  <p className="download-qr-caption">
+                    {selectedBuild.platform === 'ios'
+                      ? selectedBuild.iosInstallUrl
+                        ? 'iPhone / iPad 请用 Safari 打开并安装'
+                        : '当前链接暂未提供 iOS 在线安装'
+                      : '使用手机浏览器扫码打开'}
+                  </p>
                   <DeviceDownloadAction
                     build={selectedBuild}
                     devicePlatform={devicePlatform}
@@ -884,7 +897,9 @@ export function DownloadPage(): JSX.Element {
         )}
         <p>
           {selectedBuild?.platform === 'ios'
-            ? '原始 IPA 文件 · 需签名工具或 TestFlight 安装'
+            ? selectedBuild.iosInstallUrl
+              ? '请在 Safari 中打开安装 · 安装结果由 iOS 系统提示'
+              : '在线安装暂不可用 · 请向发布方获取安装链接'
             : '原始安装包 · 仅供内部使用'}
         </p>
       </footer>
@@ -1002,11 +1017,29 @@ export function DownloadPage(): JSX.Element {
           <h3>{platform} 安装说明</h3>
           <p>
             {build.platform === 'ios'
-              ? '本页提供原始 IPA 文件，iOS 无法通过浏览器直接安装。请联系发布方获取企业签名、TestFlight 入口或使用签名工具安装。'
+              ? selectedBuild?.iosInstallUrl
+                ? '请在 iPhone / iPad 的 Safari 中打开此页，点击「安装 iOS 应用」并按系统提示确认。从飞书或微信内打开时，请使用浏览器菜单转到 Safari。系统安装可能在后台进行，可返回主屏幕查看进度。'
+                : '当前链接暂未提供 iOS 在线安装。下载 IPA 文件不会直接在手机上安装 App，请向发布方获取在线安装链接。'
               : build.platform === 'android'
                 ? '下载完成后打开 APK 文件。如系统提示禁止安装未知应用，请确认来源可信，再为当前浏览器或文件管理器开启安装权限。'
                 : '下载完成后按系统指引安装。如提示应用来源未知，请先向发布方确认来源可信。'}
           </p>
+          {build.platform === 'ios' ? (
+            <>
+              <h3>iOS 安装结果</h3>
+              <p>
+                确认安装后，可返回主屏幕查看进度。安装是否成功以 iOS
+                系统提示为准；如果出现「无法验证其完整性」等提示，请将提示反馈给发布方。
+              </p>
+              {selectedBuild?.downloadFileUrl ? (
+                <p>
+                  需要通过电脑安装时，可
+                  <a href={selectedBuild.downloadFileUrl}>下载原始 IPA 文件</a>。 TestFlight
+                  需要发布方另外提供邀请链接。
+                </p>
+              ) : null}
+            </>
+          ) : null}
           <h3>下载后打不开安装包？</h3>
           <p>
             请核对文件大小。如果下载中断，请删除未完成的文件后重新下载。仍无法打开时，可用系统自带浏览器重试。

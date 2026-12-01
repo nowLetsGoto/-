@@ -94,6 +94,7 @@ var allowedMethods = map[string]string{
 	contract.RouteSharedBuild:         "GET",
 	contract.RouteSharedBuildVersions: "GET",
 	contract.RouteSharedBuildFile:     "GET",
+	contract.RouteSharedBuildManifest: "GET",
 	contract.RouteSharedDownloadCount: "POST",
 }
 
@@ -169,6 +170,8 @@ func NewRouter(d Deps) http.Handler {
 		api.Get("/public/builds/{id}", middleware.Wrap(d.Builds.SharedGet))
 		api.Get("/public/builds/{id}/versions", middleware.Wrap(d.Builds.SharedVersions))
 		api.Get("/public/builds/{id}/file", middleware.Wrap(d.Builds.SharedDownloadFile))
+		// iOS 在线安装清单：itms-services 拉的就是这个 XML，同样凭分享凭证校验。
+		api.Get("/public/builds/{id}/manifest.plist", middleware.Wrap(d.Builds.SharedIOSManifest))
 		api.Post("/public/builds/{id}/download-count", middleware.Wrap(d.Builds.SharedDownloadCount))
 
 		// 外部系统上传：X-API-Key 鉴权，与管理端登录态互不影响。
