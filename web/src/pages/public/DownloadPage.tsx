@@ -471,8 +471,9 @@ export function DownloadPage(): JSX.Element {
       return;
     }
     // 直链绕过本站文件接口，原来的计数点不会触发；这里补一次。
+    // iOS 安装走 itms-services，由 manifest 接口统一计数，不能再在这里重复记。
     // 计数是旁路，失败也不能拦住用户下载。
-    if (selectedBuild?.downloadDirectUrl && shareToken) {
+    if (!selectedBuild?.iosInstallUrl && selectedBuild?.downloadDirectUrl && shareToken) {
       void recordSharedDownload(selectedBuild.id, shareToken).catch(() => {});
     }
     setDownloadDisabled(true);

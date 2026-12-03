@@ -110,7 +110,12 @@ func (s *BuildService) syncToR2(build contract.Build, mode contract.SessionMode)
 		log.Printf("R2 同步跳过：读取文件信息失败 id=%s err=%v", build.ID, err)
 		return
 	}
-	key := r2.Key(path.Base(build.RelativePath))
+	// 淘汰会保留原 r2_key：它可能带 {租户}/{项目}/direct/ 前缀，是归属线索。
+	// 重推必须复用这个 key；只有从未同步过的普通上传才按文件名生成新 key。
+	key := build.R2Key
+	if key == "" {
+		key = r2.Key(path.Base(build.RelativePath))
+	}
 	contentType, _ := s.contentTypeOf(build.Platform)
 
 	ctx, cancel := context.WithTimeout(context.Background(), r2SyncTimeout)

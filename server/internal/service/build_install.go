@@ -91,12 +91,7 @@ func (s *BuildService) iosManifest(ctx context.Context, build contract.Build) ([
 	if err != nil {
 		return nil, err
 	}
-	file, err := os.Open(ref.AbsPath)
-	if err != nil {
-		return nil, contract.NotFound(contract.ResourceBuild)
-	}
-	defer file.Close()
-	meta, err := parser.Parse(file, ref.Size, contract.PlatformIOS)
+	meta, err := s.parseIOSMeta(ctx, build, ref)
 	if err != nil || strings.TrimSpace(meta.PackageID) == "" || strings.TrimSpace(meta.BuildNumber) == "" {
 		return nil, &contract.ValidationError{Message: "IPA 中缺少有效的 Bundle ID 或构建号，请检查原始安装包后重新上传"}
 	}
@@ -111,6 +106,33 @@ func (s *BuildService) iosManifest(ctx context.Context, build contract.Build) ([
 			Kind: "software", Title: title,
 		},
 	}}}, plist.XMLFormat)
+}
+
+// parseIOSMeta 读取 IPA 内的 Bundle ID 与构建号。
+//
+// 优先读本机副本；直传包在后台留底完成前本地还没有文件，此时直接按 Range
+// 从 R2 读 manifest 所需字节，避免用户刚发布就点安装却得到 404。
+// 远端读取失败仍交给上层转成可读的 IPA 校验错误。
+func (s *BuildService) parseIOSMeta(
+	ctx context.Context, build contract.Build, ref contract.FileRef,
+) (contract.ParsedMeta, error) {
+	file, err := os.Open(ref.AbsPath)
+	if err == nil {
+		defer file.Close()
+		return parser.Parse(file, ref.Size, contract.PlatformIOS)
+	}
+	if ref.R2Key == "" {
+		return contract.ParsedMeta{}, contract.NotFound(contract.ResourceBuild)
+	}
+	direct := s.R2SignedURL(ctx, ref)
+	if direct == "" {
+		return contract.ParsedMeta{}, contract.NotFound(contract.ResourceBuild)
+	}
+	// 只读 manifest 范围，不把整包拉回本机；解析器需要 ReaderAt，RangeReader 正好匹配。
+	return parser.Parse(
+		storage.NewHTTPRangeReader(direct, storage.HTTPClientForRange()),
+		ref.Size, contract.PlatformIOS,
+	)
 }
 
 // iosPackageURL 返回 iOS OTA 的最终直链。
