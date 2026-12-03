@@ -1,6 +1,6 @@
 // 职责：为已授权的 iOS 包生成 Apple OTA 安装清单。
 // 输入：包 ID、独立分享凭证及原始 IPA；输出：包含最终 HTTPS 直链的 XML plist。
-// 边界：先校验分享再读文件；签名有效性与设备安装资格由 iOS 判断；不改包、不写库、不计下载。
+// 边界：先校验分享再读文件；签名有效性与设备安装资格由 iOS 判断；不改包、不写库。
 //
 //	唯一的网络动作是生成清单前对直链做一次 Range 预检：iOS OTA 要求
 //	software-package 是可分段读取的最终地址，不能是 302 中转。
@@ -65,12 +65,18 @@ type iosManifestMeta struct {
 }
 
 // SharedIOSManifest 与详情、IPA 下载共用分享校验，清单不能绕过撤销或跨包限制。
-func (s *BuildService) SharedIOSManifest(ctx context.Context, id, token string) ([]byte, error) {
-	build, _, err := s.sharedBuild(ctx, id, token)
+//
+// 返回 mode 是为了让 handler 在清单成功下发后记一次安装尝试；
+// iOS 直达 CDN 后不再经过文件接口，计数只能落在清单这一层。
+func (s *BuildService) SharedIOSManifest(
+	ctx context.Context, id, token string,
+) ([]byte, contract.SessionMode, error) {
+	build, mode, err := s.sharedBuild(ctx, id, token)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return s.iosManifest(ctx, build)
+	body, err := s.iosManifest(ctx, build)
+	return body, mode, err
 }
 
 // iosManifest 只接收已经授权的包；安装元数据取文件事实，避免可编辑的展示字段影响安装。

@@ -36,13 +36,18 @@ const r2SignedURLTTL = 30 * time.Minute
 // r2SyncTimeout 限制单次上传时长，避免卡住的连接长期占用 goroutine。
 const r2SyncTimeout = 30 * time.Minute
 
-// r2PrewarmTimeout 限制预热请求时长。预热只读 256KB，正常远低于此值；
+// r2PrewarmTimeout 限制小包预热时长。预热只读 256KB，正常远低于此值；
 // 给 30 秒余量足以应对跨境冷启动的回源握手。
 const r2PrewarmTimeout = 30 * time.Second
 
-// r2PrewarmBytes 是预热时读取的字节数。取 256KB 与 Range 读取的块大小一致：
+// r2PrewarmBytes 是普通包预热时读取的字节数。取 256KB 与 Range 读取的块大小一致：
 // 足够触发 Cloudflare 完整回源并建立缓存，又不为预热传输整个包。
 const r2PrewarmBytes = 256 * 1024
+
+// r2FullPrewarmTimeout 是 iOS 全量预热的兜底上限。
+// iOS 按 Range 分段下载，只预热头部对后续块帮助有限；62MB 包实测约 30 秒，
+// 给 10 分钟足以覆盖慢速链路，又不让 goroutine 永久挂住。
+const r2FullPrewarmTimeout = 10 * time.Minute
 
 // R2SignedURL 为已镜像的文件签发下载直链；未启用或未镜像时返回空串。
 // 调用方据此决定 302 跳转还是本地流式。
@@ -122,7 +127,7 @@ func (s *BuildService) syncToR2(build contract.Build, mode contract.SessionMode)
 	}
 	log.Printf("R2 同步完成 id=%s key=%s", build.ID, key)
 	// 镜像完成即预热 CDN：把首个下载者的回源等待转移到此处。
-	s.prewarmCDNAsync(build.TenantID, key)
+	s.prewarmCDNAsync(build.TenantID, key, build.Platform, info.Size())
 }
 
 // syncToR2Async 在后台镜像，不阻塞当前请求。
@@ -143,18 +148,15 @@ func (s *BuildService) contentTypeOf(platform string) (string, error) {
 
 // prewarmCDNAsync 在后台预热 Cloudflare 边缘缓存，让首个下载者不必等待回源。
 //
-// 原理：CDN 对未被访问过的对象首请求要回源 R2 并填充边缘节点，119MB 包实测
-// 首下载只有 0.5MB/s，填满缓存后可达 2.8MB/s。这里主动发一次小 Range 请求触发
-// 缓存填充，把这段等待从用户身上转移到发布瞬间。
-//
-// 只读前 256KB：足以让 Cloudflare 走完整回源路径并建立对象缓存条目，
-// 同时不为预热传输整个包。
+// 普通包只读前 256KB：足够让 Cloudflare 建立对象缓存条目，又不为预热传输整个包。
+// iOS 例外：itms-services 会按 Range 分段拉取 IPA，只热头部对后续块帮助有限，
+// 因此按对象大小整包预热。字节从 R2 到 CDN 不产生出口费，代价只是后台带宽。
 //
 // 失败仅记日志——预热是纯加速旁路，绝不影响发布结果。
 //
 // 注意：不使用调用方的 ctx。Create 的请求上下文在响应返回后即被取消，
 // 而预热要在那之后继续跑，故用独立的后台上下文与超时。
-func (s *BuildService) prewarmCDNAsync(tenantID, key string) {
+func (s *BuildService) prewarmCDNAsync(tenantID, key, platform string, size int64) {
 	r2 := s.r2.Get(tenantID)
 	if r2 == nil || key == "" {
 		return
@@ -165,23 +167,38 @@ func (s *BuildService) prewarmCDNAsync(tenantID, key string) {
 		return
 	}
 
+	full := platform == contract.PlatformIOS && size > 0
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), r2PrewarmTimeout)
+		timeout := r2PrewarmTimeout
+		if full {
+			timeout = r2FullPrewarmTimeout
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
 			return
 		}
-		req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", r2PrewarmBytes-1))
+		if !full {
+			req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", r2PrewarmBytes-1))
+		}
+
 		resp, err := prewarmClient.Do(req)
 		if err != nil {
 			log.Printf("CDN 预热失败 key=%s err=%v", key, err)
 			return
 		}
 		defer resp.Body.Close()
-		_, _ = io.Copy(io.Discard, resp.Body)
-		log.Printf("CDN 预热完成 key=%s status=%d cache=%s", key, resp.StatusCode, resp.Header.Get("cf-cache-status"))
+
+		// 全量预热按对象大小封顶，避免异常响应把磁盘/内存写爆；
+		// 普通预热只读 256KB。
+		limit := int64(r2PrewarmBytes)
+		if full {
+			limit = size
+		}
+		written, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, limit))
+		log.Printf("CDN 预热完成 key=%s status=%d cache=%s bytes=%d", key, resp.StatusCode, resp.Header.Get("cf-cache-status"), written)
 	}()
 }
 

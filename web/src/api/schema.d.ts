@@ -973,7 +973,7 @@ export interface paths {
         };
         /**
          * 免登录获取 iOS 在线安装清单（Apple OTA plist）
-         * @description itms-services 协议拉取的就是这个 XML 清单，成功响应不套 JSON 外壳。 每次验证分享签名、分区、包 ID、有效期和撤销状态；缺失或无效凭证统一返回 404。 清单里的 software-package 优先指向最终 HTTPS 直链（R2/CDN 或短期签名地址）， 并先做 2 字节 Range 预检：iOS OTA 不依赖 302，会按 Range 分段下载。 直链不可用时回落本站文件接口；撤销分享后清单入口立即失效。 清单元数据取原始 IPA 内的 Bundle ID 与构建号，不使用可编辑的展示字段； 非 iOS、基址不是 HTTPS 或 IPA 缺少 Bundle ID / 构建号时返回 400。
+         * @description itms-services 协议拉取的就是这个 XML 清单，成功响应不套 JSON 外壳。 每次验证分享签名、分区、包 ID、有效期和撤销状态；缺失或无效凭证统一返回 404。 清单里的 software-package 优先指向最终 HTTPS 直链（R2/CDN 或短期签名地址）， 并先做 2 字节 Range 预检：iOS OTA 不依赖 302，会按 Range 分段下载。 直链不可用时回落本站文件接口；撤销分享后清单入口立即失效。 清单成功下发后记一次安装尝试：iOS 直达 CDN 后不再经过文件接口， 这是唯一还能落在本站的计数点。 清单元数据取原始 IPA 内的 Bundle ID 与构建号，不使用可编辑的展示字段； 非 iOS、基址不是 HTTPS 或 IPA 缺少 Bundle ID / 构建号时返回 400。
          */
         get: operations["getSharedIOSManifest"];
         put?: never;

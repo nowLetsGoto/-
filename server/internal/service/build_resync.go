@@ -218,7 +218,7 @@ func (s *BuildService) uploadResync(ctx context.Context, build contract.Build, i
 	}
 
 	// 预热 CDN：让首个下载者命中边缘缓存，而不是等待回源。
-	s.prewarmCDNAsync(build.TenantID, build.R2Key)
+	s.prewarmCDNAsync(build.TenantID, build.R2Key, build.Platform, size)
 	return nil
 }
 

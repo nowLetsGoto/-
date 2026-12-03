@@ -442,7 +442,7 @@ func (s *BuildService) Create(ctx context.Context, in contract.CommitInput, iden
 			build.R2State = contract.R2StateSynced
 			// 预热 CDN：让首个下载者命中边缘缓存，而不是等待回源。
 			// 下载名元数据已在直传时写入，此处无需再补。
-			s.prewarmCDNAsync(tenantFor(ctx, project), staged.r2Key)
+			s.prewarmCDNAsync(tenantFor(ctx, project), staged.r2Key, build.Platform, fileSize)
 		}
 		// 直传包的字节只在 R2，本机还没有副本：立即排队拉回。
 		// 异步执行，不阻塞发布——用户此刻已经能通过 CDN 下载，
