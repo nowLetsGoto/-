@@ -275,6 +275,26 @@ make down
 
 **DDL 单一来源**：建表语句只有 `server/internal/repository/schema.sql` 一份，由 `//go:embed` 打进二进制，进程启动时幂等执行 —— **不依赖当前工作目录**，`cd server && go run ./cmd/server` 与仓库根直接运行效果一致；容器里同一份文件再挂给 PG initdb 作为双保险。
 
+### ④ GitHub Actions 自动部署与飞书通知
+
+`main` 更新后，`deploy` 工作流在 Mac 自建 runner 的专用 workspace 检出本次提交，安装锁定依赖，依次构建前端、编译 Go、原子替换常驻二进制并重启 `com.dandelion.server`。构建不会修改开发目录；新进程、数据库、存储和公网入口全部检查通过后才标记部署成功。手动运行也仅接受 `main`。
+
+在仓库 **Settings → Secrets and variables → Actions** 配置：
+
+| 名称 | 位置 | 用途 |
+| --- | --- | --- |
+| `FEISHU_WEBHOOK_URL` | Secret | 飞书自定义机器人地址 |
+| `FEISHU_SIGN_SECRET` | Secret | 机器人启用签名校验时填写；未启用时留空 |
+| `PUBLIC_BASE_URL` | Variable | 与运行环境一致的公网根地址，末尾不带 `/` |
+
+飞书群会收到“开始构建”“开始部署”“最终结果”卡片，展示提交、构建人、运行编号、耗时和日志入口。构建人取 `github.actor`，即触发 `main` 更新的 GitHub 账号；他人重跑时单独展示 `github.triggering_actor`，保留原构建人。手动发起的独立运行显示该次发起人。
+
+机器人开启关键词校验时加入 `Dandelion`。复用安装包通知机器人时，保留原关键词并增加该关键词。HTTP 成功且飞书业务码为 0 才确认送达；通知失败在 Actions 中告警，不改变部署结果。
+
+runner 需要 Node、npm、Go、make、Python 3、git 和已安装的 launchd 服务。保留现有 PATH 和空 `NODE_OPTIONS` 配置，运行参数继续使用常驻服务原配置。`make deploy` 复用相同的准备、构建、发布及验收步骤，本地执行不发送飞书通知；它现在会把服务缺失或验收不通过视为失败。
+
+runner 离线、检出失败或强制终止时，首版无法保证群通知；以 Actions 记录为准。详细流程和验收清单见 [构建部署与飞书通知 MVP](docs/20-CICD-FEISHU-MVP.md)。
+
 ### 规模化（未来）
 对象存储 + CDN、读副本与连接池；前提是文件与元数据都外置，第一版单进程带本地卷，不能直接多副本。
 

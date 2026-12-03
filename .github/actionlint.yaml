@@ -1,0 +1,6 @@
+# 职责：声明工作流使用的自建 runner 标签，供 actionlint 校验。
+# 输入：.github/workflows/ 下的工作流；输出：识别 dandelion 标签的语法检查。
+# 边界：仅配置静态检查，不注册 runner，不改变任务路由或权限。
+self-hosted-runner:
+  labels:
+    - dandelion

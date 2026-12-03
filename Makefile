@@ -7,7 +7,12 @@
 -include .env
 export DATABASE_URL PUBLIC_BASE_URL PORT HOST STORAGE_DIR MAX_UPLOAD_MB GO_ENV VITE_API_BASE ADMIN_USERNAME ADMIN_PASSWORD AUTH_SECRET R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_BUCKET R2_PUBLIC_BASE_URL
 
-.PHONY: gen\:api dev dev-web build deploy test lint up down
+DEPLOY_STATE_FILE ?= $(CURDIR)/bin/deploy-state.json
+export DEPLOY_STATE_FILE
+
+.PHONY: gen\:api dev dev-web build deploy test lint up down ci-prepare \
+	deploy-init deploy-build deploy-publish deploy-verify-local deploy-verify-public \
+	deploy-finish deploy-notify-start deploy-notify-publish deploy-notify-finish
 
 # 契约变更时重生成前端类型；生成物入库，前端 dev 不需要 Go、后端 build 不需要 Node。
 gen\:api:
@@ -26,21 +31,50 @@ build:
 	npm --prefix web run build
 	cd server && CGO_ENABLED=0 go build -o ../bin/dandelion ./cmd/server
 
-# 构建并让「正在对外服务的后台进程」立即跑上新版本。
-# 为什么需要单独一步：launchd 常驻的是 ~/dandelion-runtime/dandelion 的副本，
-# 直接把新构建拷过去并重启服务，公网才会看到最新代码。
-# 若后台服务尚未安装，这一步只做构建，不报错。
+# 完整发布复用流水线各目标；顺序调用防止 make -j 把构建与替换并发执行。
+# 服务缺失、依赖不健康或公网不可访问均判失败；本地执行不发送飞书消息。
 deploy:
+	@$(MAKE) deploy-init
+	@$(MAKE) ci-prepare
+	@$(MAKE) deploy-build
+	@$(MAKE) deploy-publish
+	@$(MAKE) deploy-verify-local
+	@$(MAKE) deploy-verify-public
+	@$(MAKE) deploy-finish
+
+deploy-init:
+	@python3 scripts/deploy_state.py init
+
+ci-prepare:
+	@python3 scripts/deploy_runtime.py prepare
+	HUSKY=0 npm --prefix web ci
+	@python3 scripts/deploy_state.py passed prepare
+
+deploy-build:
+	@python3 scripts/deploy_state.py begin build
 	@$(MAKE) build
-	@mkdir -p "$$HOME/dandelion-runtime/logs"
-	@cp -f bin/dandelion "$$HOME/dandelion-runtime/dandelion"
-	@chmod +x "$$HOME/dandelion-runtime/dandelion"
-	@if launchctl print "gui/$$(id -u)/com.dandelion.server" >/dev/null 2>&1; then \
-		launchctl kickstart -k "gui/$$(id -u)/com.dandelion.server"; \
-		echo "已重启服务，公网将使用新版本"; \
-	else \
-		echo "后台服务未安装（跳过重启）。需要常驻请执行：bash scripts/install-autostart.sh"; \
-	fi
+	@python3 scripts/deploy_state.py passed build
+
+deploy-publish:
+	@python3 scripts/deploy_runtime.py publish
+
+deploy-verify-local:
+	@python3 scripts/deploy_verify.py local
+
+deploy-verify-public:
+	@python3 scripts/deploy_verify.py public
+
+deploy-finish:
+	@python3 scripts/deploy_state.py finish
+
+deploy-notify-start:
+	@python3 scripts/deploy_notify.py started
+
+deploy-notify-publish:
+	@python3 scripts/deploy_notify.py deploying
+
+deploy-notify-finish:
+	@python3 scripts/deploy_notify.py finished
 
 test:
 	cd server && go test ./...

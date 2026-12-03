@@ -1,65 +1,103 @@
-# deploy.yml · 合并到 main 即部署到本机。
-# 职责：由本机的自建 runner 执行「还原构建产物 → 快进 → 构建 → 重启 → 健康检查」。
-# 输入：push 到 main（或手动 workflow_dispatch 重跑）；runner 标签 self-hosted/macos/dandelion。
-# 输出：~/dandelion-runtime/dandelion 换成新版本，公网立即生效；日志留在 runner 里可回看。
-# 边界：不跑测试与 lint——那些属于合并前的事，部署只负责把已验证的提交送上线；
-#       也不 checkout：部署对象是本机唯一那份签出，runner 自己的 workspace 只是临时副本。
+# 职责：在 Mac 自建 runner 构建指定 main 提交、发布验收，并向飞书报告阶段状态。
+# 输入：push main / 手动运行 main、Actions 飞书 Secrets、PUBLIC_BASE_URL Variable。
+# 输出：常驻二进制、部署验收结果、飞书状态卡片与 Actions 运行摘要。
+# 边界：构建只使用 runner 专用 workspace；通知失败不改变部署结果，不执行测试或自动回滚。
 name: deploy
 
 on:
   push:
     branches: [main]
-  # 排障时手动重跑，不必为了触发而空提交一次。
   workflow_dispatch:
 
-# 同一时刻只允许一个部署：后到的排队而不是取消前者，
-# 否则构建被打断会留下「新前端 + 旧二进制」的半成品状态。
+permissions:
+  contents: read
+
+# 新提交不取消正在执行的发布；GitHub 的待运行记录仍可能被更新提交替换。
 concurrency:
   group: deploy-main
   cancel-in-progress: false
 
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, macos, dandelion]
     timeout-minutes: 15
-    # runner 由 launchd 拉起，默认 PATH 只有 /usr/bin:/bin，
-    # 找不到 brew 装的 go 与 node——不显式给出，第一步 make 就会 command not found。
-    # NODE_OPTIONS 必须清空：从带注入的终端启动 runner 时，vite 的 rm 会被外部 shim 拦下，
-    # 构建以「safe-delete」错误告终；清空后构建与在普通终端里执行完全一致。
     env:
       PATH: /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
       NODE_OPTIONS: ""
+      VITE_API_BASE: ""
+      PUBLIC_BASE_URL: ${{ vars.PUBLIC_BASE_URL }}
     steps:
-      - name: 同步到最新提交
-        # 部署机是只读副本，不承载任何本地修改：fetch + reset 是唯一可靠的同步方式。
-        # 以前只还原 index.html 再 pull，一旦 runner 上出现别的本地改动或分叉，
-        # 部署会连续卡在「同步」这一步，而构建和健康检查根本不会执行。
-        # 同时清掉被忽略的旧 assets，避免每次构建累积旧 chunk 占满磁盘。
-        #
-        # 重试与 HTTP/1.1 都是网络层的绕行：这台机器到 github.com 的 HTTP/2 会间歇性
-        # 断流（curl 16 / curl 28），一次 fetch 失败就让整次部署作废，而部署语义没变。
-        # 三次都失败要显式失败——否则会拿旧提交继续构建，看着「部署成功」其实上线了旧代码。
+      - name: 记录执行开始时间
         run: |
-          cd "$HOME/Projects/dandelion"
-          fetched=0
-          for attempt in 1 2 3; do
-            if git -c http.version=HTTP/1.1 fetch --prune origin main; then fetched=1; break; fi
-            echo "fetch 第 ${attempt} 次失败，10 秒后重试"
-            sleep 10
-          done
-          if [ "$fetched" -ne 1 ]; then
-            echo "::error::三次 fetch 均失败，判定为网络不可用，本次不部署"
-            exit 1
-          fi
-          git reset --hard origin/main
-          git clean -fdX server/public
-          echo "部署提交：$(git rev-parse --short HEAD)"
+          echo "DEPLOY_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+          echo "DEPLOY_STATE_FILE=${RUNNER_TEMP}/dandelion-deploy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json" >> "$GITHUB_ENV"
 
-      - name: 构建并重启服务
-        run: |
-          cd "$HOME/Projects/dandelion"
-          make deploy
+      - name: 检出本次提交
+        uses: actions/checkout@v4
+        # 沿用部署机的 HTTP/1.1 网络兼容设置；checkout 内置 fetch 重试。
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: http.version
+          GIT_CONFIG_VALUE_0: HTTP/1.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
-      - name: 健康检查
-        # 服务重启有秒级窗口，重试而不是立即失败，避免把正常抖动记成部署失败。
-        run: curl -fsS --retry 5 --retry-delay 2 --retry-connrefused http://127.0.0.1:10088/healthz
+      - name: 初始化部署记录
+        id: init
+        run: make deploy-init
+
+      - name: 飞书通知 · 开始构建
+        continue-on-error: true
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_SIGN_SECRET: ${{ secrets.FEISHU_SIGN_SECRET }}
+        run: make deploy-notify-start
+
+      - name: 检查部署配置并安装依赖
+        id: prepare
+        run: make ci-prepare
+
+      - name: 构建前端与 Go 二进制
+        id: build
+        run: make deploy-build
+
+      - name: 飞书通知 · 开始部署
+        continue-on-error: true
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_SIGN_SECRET: ${{ secrets.FEISHU_SIGN_SECRET }}
+        run: make deploy-notify-publish
+
+      - name: 发布运行文件并重启服务
+        id: publish
+        run: make deploy-publish
+
+      - name: 验收新进程与本机依赖
+        id: local
+        run: make deploy-verify-local
+
+      - name: 验收公网健康接口与页面
+        id: public
+        run: make deploy-verify-public
+
+      - name: 整理部署结果
+        id: finish
+        if: ${{ always() && steps.init.outcome == 'success' }}
+        env:
+          DEPLOY_JOB_STATUS: ${{ job.status }}
+          DEPLOY_PREPARE_RESULT: ${{ steps.prepare.outcome }}
+          DEPLOY_BUILD_RESULT: ${{ steps.build.outcome }}
+          DEPLOY_PUBLISH_RESULT: ${{ steps.publish.outcome }}
+          DEPLOY_LOCAL_RESULT: ${{ steps.local.outcome }}
+          DEPLOY_PUBLIC_RESULT: ${{ steps.public.outcome }}
+        run: make deploy-finish
+
+      - name: 飞书通知 · 最终结果
+        if: ${{ always() && steps.finish.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_SIGN_SECRET: ${{ secrets.FEISHU_SIGN_SECRET }}
+        run: make deploy-notify-finish
