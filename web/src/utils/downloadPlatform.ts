@@ -6,6 +6,11 @@
  */
 import type { Environment, Platform, PublicBuildVersion } from '../api/builds';
 
+/** 判断是否鸿蒙设备（含旧版 HarmonyOS 与 HarmonyOS NEXT）。 */
+export function isHarmonyDevice(userAgent: string): boolean {
+  return /HarmonyOS|OpenHarmony/i.test(userAgent);
+}
+
 export function detectDevicePlatform(
   userAgent: string,
   browserPlatform: string,

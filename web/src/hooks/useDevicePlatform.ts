@@ -4,7 +4,7 @@
  * 边界：只做设备提示，不自动跳转、不发请求、不把视口宽度当作操作系统。
  */
 import { useState } from 'react';
-import { detectDevicePlatform } from '../utils/downloadPlatform';
+import { detectDevicePlatform, isHarmonyDevice } from '../utils/downloadPlatform';
 
 export function useDevicePlatform() {
   const [platform] = useState(() =>
@@ -13,4 +13,12 @@ export function useDevicePlatform() {
       : detectDevicePlatform(navigator.userAgent, navigator.platform, navigator.maxTouchPoints),
   );
   return platform;
+}
+
+/** 鸿蒙设备才允许看到 HAP；旧版鸿蒙仍可装 APK，所以不能只看 platform。 */
+export function useHarmonyDevice(): boolean {
+  const [harmony] = useState(
+    () => typeof navigator !== 'undefined' && isHarmonyDevice(navigator.userAgent),
+  );
+  return harmony;
 }

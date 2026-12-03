@@ -20,7 +20,7 @@ import {
 import { Skeleton } from '../../components/Skeleton';
 import { Empty, ErrorState } from '../../components/States';
 import { useCopyText } from '../../hooks/useCopyText';
-import { useDevicePlatform } from '../../hooks/useDevicePlatform';
+import { useDevicePlatform, useHarmonyDevice } from '../../hooks/useDevicePlatform';
 import { useEnvironment } from '../../hooks/useEnvironment';
 import { useMediaQuery } from '../../hooks/useMediaQuery';
 import { usePublicDownload } from '../../hooks/usePublicDownload';
@@ -304,6 +304,7 @@ export function DownloadPage(): JSX.Element {
   const copyText = useCopyText();
   const mobile = useMediaQuery('(max-width: 760px)');
   const devicePlatform = useDevicePlatform();
+  const harmonyDevice = useHarmonyDevice();
   const { id = '' } = useParams<{ id: string }>();
   const [params] = useSearchParams();
   const shareToken = params.get('shareToken');
@@ -404,7 +405,11 @@ export function DownloadPage(): JSX.Element {
     (item) =>
       item.value === 'android' ||
       item.value === 'ios' ||
-      platformVersions.some((version) => version.platform === item.value),
+      // HAP 只对鸿蒙设备展示：旧版鸿蒙可装 APK，但仍可能要用 HAP；
+      // 普通 Android / iOS / 桌面不应看到鸿蒙包。
+      (item.value === 'harmony' &&
+        harmonyDevice &&
+        platformVersions.some((version) => version.platform === item.value)),
   ).map((item) => {
     const published = !!findPlatformVersion(platformVersions, item.value, environment);
     return {
