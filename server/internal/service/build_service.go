@@ -213,8 +213,8 @@ func parseResult(token string, parsed contract.ParsedMeta, warning string) contr
 func parseWarning(err error) string {
 	message := err.Error()
 	switch {
-	case strings.Contains(message, "超时"):
-		return "解析超时，请手动填写应用名、包名与版本号"
+	case errors.Is(err, context.DeadlineExceeded), strings.Contains(message, "超时"):
+		return "解析超时，已识别信息已保留，其余信息请手动填写"
 	case strings.Contains(message, "hap"):
 		return "暂不支持解析 .hap，请手动填写应用名、包名与版本号"
 	case strings.Contains(message, "zip"), strings.Contains(message, "plist"), strings.Contains(message, "清单"):
