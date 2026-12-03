@@ -269,6 +269,17 @@ function DeviceDownloadAction({
     return <DownloadLink build={build} disabled={disabled} onClick={onDownload} />;
   }
   const label = platformLabel(devicePlatform);
+  // NEXT 没有 Android 兼容层，APK 下载了也装不上；这里必须明确指向 HAP。
+  if (devicePlatform === 'harmony' && !target) {
+    return (
+      <div className="download-device-match">
+        <p>当前为 HarmonyOS NEXT，Android 包无法安装；请发布 HAP 包。</p>
+        <Button className="download-install" type="button" disabled>
+          暂无 鸿蒙 包
+        </Button>
+      </div>
+    );
+  }
   return (
     <div className="download-device-match">
       <p>
