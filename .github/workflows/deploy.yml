@@ -35,9 +35,22 @@ jobs:
         # 以前只还原 index.html 再 pull，一旦 runner 上出现别的本地改动或分叉，
         # 部署会连续卡在「同步」这一步，而构建和健康检查根本不会执行。
         # 同时清掉被忽略的旧 assets，避免每次构建累积旧 chunk 占满磁盘。
+        #
+        # 重试与 HTTP/1.1 都是网络层的绕行：这台机器到 github.com 的 HTTP/2 会间歇性
+        # 断流（curl 16 / curl 28），一次 fetch 失败就让整次部署作废，而部署语义没变。
+        # 三次都失败要显式失败——否则会拿旧提交继续构建，看着「部署成功」其实上线了旧代码。
         run: |
           cd "$HOME/Projects/dandelion"
-          git fetch --prune origin main
+          fetched=0
+          for attempt in 1 2 3; do
+            if git -c http.version=HTTP/1.1 fetch --prune origin main; then fetched=1; break; fi
+            echo "fetch 第 ${attempt} 次失败，10 秒后重试"
+            sleep 10
+          done
+          if [ "$fetched" -ne 1 ]; then
+            echo "::error::三次 fetch 均失败，判定为网络不可用，本次不部署"
+            exit 1
+          fi
           git reset --hard origin/main
           git clean -fdX server/public
           echo "部署提交：$(git rev-parse --short HEAD)"
