@@ -6,7 +6,10 @@ package service
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -98,7 +101,7 @@ func TestIOSManifestUsesOriginalIPAMetadataAndEscapesXML(t *testing.T) {
 			"CFBundleIdentifier": "com.example.original", "CFBundleVersion": "1547",
 			"CFBundleShortVersionString": "26.11.99", "CFBundleDisplayName": "景田 <测试> & 内部应用",
 		}, format)
-		data, err := svc.iosManifest(build)
+		data, err := svc.iosManifest(context.Background(), build)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -144,9 +147,94 @@ func TestIOSManifestRejectsUninstallableInput(t *testing.T) {
 			svc, build := testInstallIPA(t, info, plist.XMLFormat)
 			tc.mutate(svc, &build)
 			var validation *contract.ValidationError
-			if _, err := svc.iosManifest(build); !errors.As(err, &validation) {
+			if _, err := svc.iosManifest(context.Background(), build); !errors.As(err, &validation) {
 				t.Fatalf("不可安装输入应明确拒绝：%v", err)
 			}
 		})
+	}
+}
+
+func TestProbeRange(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		status       int
+		contentRange string
+		wantErr      bool
+	}{
+		{name: "支持 Range", status: http.StatusPartialContent, contentRange: "bytes 0-1/10"},
+		{name: "忽略 Range 返回 200", status: http.StatusOK, wantErr: true},
+		{name: "对象缺失返回 404", status: http.StatusNotFound, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Range") != "bytes=0-1" {
+					t.Errorf("预检必须带 Range，实际 %q", r.Header.Get("Range"))
+				}
+				if tc.contentRange != "" {
+					w.Header().Set("Content-Range", tc.contentRange)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte("IP"))
+			}))
+			defer srv.Close()
+
+			err := probeRange(context.Background(), srv.URL)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("probeRange err=%v wantErr=%v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestIOSPackageURLPrefersDirectRangeURL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "bytes=0-1" {
+			t.Errorf("预检必须带 Range，实际 %q", r.Header.Get("Range"))
+		}
+		w.Header().Set("Content-Range", "bytes 0-1/10")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("IP"))
+	}))
+	defer srv.Close()
+
+	r2, err := storage.NewR2(context.Background(), storage.R2Config{
+		AccountID: "acct", AccessKeyID: "key", SecretKey: "secret",
+		Bucket: "bucket", PublicBaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("构造 R2 失败: %v", err)
+	}
+	refs := storage.NewR2Ref()
+	refs.Set("tenant", r2)
+	svc := &BuildService{r2: refs}
+
+	build := contract.Build{
+		ID: "67ebdb8c-81ec-4598-a3d8-dc9f99980754", Platform: "ios", FileExt: "ipa",
+		R2State: contract.R2StateSynced, R2Key: "direct/app.ipa",
+		DownloadFileURL: "https://fallback.example/api/v1/public/builds/x/file",
+	}
+	got := svc.iosPackageURL(context.Background(), build, contract.FileRef{
+		TenantID: "tenant", R2Key: "direct/app.ipa",
+	})
+	if want := srv.URL + "/direct/app.ipa"; got != want {
+		t.Fatalf("iOS 应优先使用支持 Range 的直链，got=%q want=%q", got, want)
+	}
+}
+
+func TestProbeRangeRejectsRedirect(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Range", "bytes 0-1/10")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("IP"))
+	}))
+	defer target.Close()
+
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer redirect.Close()
+
+	if err := probeRange(context.Background(), redirect.URL); err == nil {
+		t.Fatal("302 不是最终地址，预检必须失败")
 	}
 }
