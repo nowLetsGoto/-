@@ -65,13 +65,20 @@ def public_url(value):
     return value.rstrip("/")
 
 
-def initialize():
-    actual_sha = subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL,
-    ).strip()
-    subject = subprocess.check_output(
-        ["git", "log", "-1", "--format=%s"], text=True, stderr=subprocess.DEVNULL,
-    ).strip()[:300]
+def initialize(from_event=False):
+    if from_event:
+        # 首条通知在代码检出前执行，只读取 GitHub 本次事件，不依赖已有工作目录。
+        with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as source:
+            event = json.load(source)
+        actual_sha = os.environ["GITHUB_SHA"]
+        subject = ((event.get("head_commit") or {}).get("message") or "手动触发构建").splitlines()[0][:300]
+    else:
+        actual_sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+        subject = subprocess.check_output(
+            ["git", "log", "-1", "--format=%s"], text=True, stderr=subprocess.DEVNULL,
+        ).strip()[:300]
     started = float(os.environ.get("DEPLOY_STARTED_AT") or time.time())
     server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
     repository = os.environ.get("GITHUB_REPOSITORY", "")
@@ -158,13 +165,13 @@ def finish():
 
 def main():
     parser = argparse.ArgumentParser(description="记录部署阶段与运行摘要")
-    parser.add_argument("action", choices=["init", "begin", "passed", "finish"])
+    parser.add_argument("action", choices=["init", "init-event", "begin", "passed", "finish"])
     parser.add_argument("stage", nargs="?", choices=list(STAGES))
     args = parser.parse_args()
     if args.action in ("begin", "passed") and not args.stage:
         parser.error("阶段不能为空")
-    if args.action == "init":
-        initialize()
+    if args.action in ("init", "init-event"):
+        initialize(from_event=args.action == "init-event")
     elif args.action == "finish":
         finish()
     elif args.action == "begin":

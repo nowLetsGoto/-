@@ -277,7 +277,7 @@ make down
 
 ### ④ GitHub Actions 自动部署与飞书通知
 
-`main` 更新后，`deploy` 工作流在 Mac 自建 runner 的专用 workspace 检出本次提交，安装锁定依赖，依次构建前端、编译 Go、原子替换常驻二进制并重启 `com.dandelion.server`。构建不会修改开发目录；新进程、数据库、存储和公网入口全部检查通过后才标记部署成功。手动运行也仅接受 `main`。
+`main` 更新后，独立的 GitHub 托管任务先根据本次事件发送开始构建通知，不等待 Mac 部署队列或完整代码检出。随后 Mac 自建 runner 在专用 workspace 检出本次提交，安装锁定依赖，依次构建前端、编译 Go、原子替换常驻二进制并重启 `com.dandelion.server`。构建不会修改开发目录；新进程、数据库、存储和公网入口全部检查通过后才标记部署成功。手动运行也仅接受 `main`。
 
 在仓库 **Settings → Secrets and variables → Actions** 配置：
 
@@ -293,7 +293,9 @@ make down
 
 runner 需要 Node、npm、Go、make、Python 3、git 和已安装的 launchd 服务。保留现有 PATH 和空 `NODE_OPTIONS` 配置，运行参数继续使用常驻服务原配置。`make deploy` 复用相同的准备、构建、发布及验收步骤，本地执行不发送飞书通知；它现在会把服务缺失或验收不通过视为失败。
 
-runner 离线、检出失败或强制终止时，首版无法保证群通知；以 Actions 记录为准。详细流程和验收清单见 [构建部署与飞书通知 MVP](docs/20-CICD-FEISHU-MVP.md)。
+CI 的 npm 安装和构建使用 `$RUNNER_TEMP/dandelion-npm-cache`，避免读取部署账号 `~/.npm` 中历史 root 文件；本地 `make deploy` 默认使用 `bin/dandelion-npm-cache`，可用 `DEPLOY_NPM_CACHE` 指定其他目录。
+
+开始通知仍需等待 GitHub 托管任务调度及网络请求；Mac runner 离线不阻挡首条通知，后续最终结果可能无法发送。检出失败或强制终止时以 Actions 记录为准。详细流程和验收清单见 [构建部署与飞书通知 MVP](docs/20-CICD-FEISHU-MVP.md)。
 
 ### 规模化（未来）
 对象存储 + CDN、读副本与连接池；前提是文件与元数据都外置，第一版单进程带本地卷，不能直接多副本。

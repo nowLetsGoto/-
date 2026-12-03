@@ -1,4 +1,4 @@
-# 职责：在 Mac 自建 runner 构建指定 main 提交、发布验收，并向飞书报告阶段状态。
+# 职责：独立通知流水线开始，在 Mac 自建 runner 构建指定 main 提交并发布验收。
 # 输入：push main / 手动运行 main、Actions 飞书 Secrets、PUBLIC_BASE_URL Variable。
 # 输出：常驻二进制、部署验收结果、飞书状态卡片与 Actions 运行摘要。
 # 边界：构建只使用 runner 专用 workspace；通知失败不改变部署结果，不执行测试或自动回滚。
@@ -12,16 +12,63 @@ on:
 permissions:
   contents: read
 
-# 新提交不取消正在执行的发布；GitHub 的待运行记录仍可能被更新提交替换。
-concurrency:
-  group: deploy-main
-  cancel-in-progress: false
-
 jobs:
-  deploy:
+  notify-start:
     if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 2
+    steps:
+      # 只下载本次 SHA 的通知脚本，不等待 Mac runner 或完整代码检出。
+      - name: 加载本次提交的通知入口
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          # 职责：引导检出前通知；输入：本次 SHA 与只读令牌；输出：临时通知入口。
+          # 边界：只取固定的三个仓库文件，不检出代码、不构建、不输出凭据。
+          import concurrent.futures
+          import os
+          import pathlib
+          import urllib.request
+
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "dandelion-notify"
+          def download(path):
+              url = (f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}"
+                     f"/contents/{path}?ref={os.environ['GITHUB_SHA']}")
+              request = urllib.request.Request(url, headers={
+                  "Accept": "application/vnd.github.raw+json",
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+              })
+              with urllib.request.urlopen(request, timeout=15) as response:
+                  content = response.read(65537)
+              if len(content) > 65536:
+                  raise RuntimeError("通知入口文件超过大小限制")
+              destination = root / path
+              destination.parent.mkdir(parents=True, exist_ok=True)
+              destination.write_bytes(content)
+
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+              list(pool.map(download, ("Makefile", "scripts/deploy_state.py", "scripts/deploy_notify.py")))
+          PY
+
+      - name: 飞书通知 · 开始构建
+        continue-on-error: true
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_SIGN_SECRET: ${{ secrets.FEISHU_SIGN_SECRET }}
+        run: make -C "$RUNNER_TEMP/dandelion-notify" deploy-notify-triggered
+
+  deploy:
+    needs: notify-start
+    # 通知入口下载失败也继续发布；取消整条工作流时停止。
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
     runs-on: [self-hosted, macos, dandelion]
     timeout-minutes: 15
+    # 仅部署串行，开始通知不受部署队列阻塞。
+    concurrency:
+      group: deploy-main
+      cancel-in-progress: false
     env:
       PATH: /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
       NODE_OPTIONS: ""
@@ -47,13 +94,6 @@ jobs:
       - name: 初始化部署记录
         id: init
         run: make deploy-init
-
-      - name: 飞书通知 · 开始构建
-        continue-on-error: true
-        env:
-          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
-          FEISHU_SIGN_SECRET: ${{ secrets.FEISHU_SIGN_SECRET }}
-        run: make deploy-notify-start
 
       - name: 检查部署配置并安装依赖
         id: prepare

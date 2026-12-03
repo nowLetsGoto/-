@@ -8,11 +8,12 @@
 export DATABASE_URL PUBLIC_BASE_URL PORT HOST STORAGE_DIR MAX_UPLOAD_MB GO_ENV VITE_API_BASE ADMIN_USERNAME ADMIN_PASSWORD AUTH_SECRET R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_BUCKET R2_PUBLIC_BASE_URL
 
 DEPLOY_STATE_FILE ?= $(CURDIR)/bin/deploy-state.json
+DEPLOY_NPM_CACHE ?= $(if $(RUNNER_TEMP),$(RUNNER_TEMP),$(CURDIR)/bin)/dandelion-npm-cache
 export DEPLOY_STATE_FILE
 
 .PHONY: gen\:api dev dev-web build deploy test lint up down ci-prepare \
 	deploy-init deploy-build deploy-publish deploy-verify-local deploy-verify-public \
-	deploy-finish deploy-notify-start deploy-notify-publish deploy-notify-finish
+	deploy-finish deploy-notify-triggered deploy-notify-start deploy-notify-publish deploy-notify-finish
 
 # 契约变更时重生成前端类型；生成物入库，前端 dev 不需要 Go、后端 build 不需要 Node。
 gen\:api:
@@ -47,12 +48,12 @@ deploy-init:
 
 ci-prepare:
 	@python3 scripts/deploy_runtime.py prepare
-	HUSKY=0 npm --prefix web ci
+	HUSKY=0 npm_config_cache="$(DEPLOY_NPM_CACHE)" npm --prefix web ci
 	@python3 scripts/deploy_state.py passed prepare
 
 deploy-build:
 	@python3 scripts/deploy_state.py begin build
-	@$(MAKE) build
+	@npm_config_cache="$(DEPLOY_NPM_CACHE)" $(MAKE) build
 	@python3 scripts/deploy_state.py passed build
 
 deploy-publish:
@@ -66,6 +67,10 @@ deploy-verify-public:
 
 deploy-finish:
 	@python3 scripts/deploy_state.py finish
+
+deploy-notify-triggered:
+	@python3 scripts/deploy_state.py init-event
+	@python3 scripts/deploy_notify.py started
 
 deploy-notify-start:
 	@python3 scripts/deploy_notify.py started

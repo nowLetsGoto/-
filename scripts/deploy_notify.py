@@ -66,7 +66,7 @@ def message(state, event, secret="", now=None):
     if state.get("rerun_actor") and state["rerun_actor"] != state["actor"]:
         lines += [f"**重跑人：** {escaped(state['rerun_actor'])}（GitHub）"]
     if event == "started":
-        lines += ["**状态：** 准备依赖与构建"]
+        lines += ["**状态：** 流水线已触发，等待代码检出与构建"]
     elif event == "deploying":
         lines += ["**构建：** 成功", f"**构建耗时：** {state.get('build_elapsed', 0)} 秒",
                   "**当前阶段：** 替换程序并重启服务"]
