@@ -308,6 +308,26 @@ function DeviceDownloadAction({
   );
 }
 
+// installHelpText 只负责把「包平台 + 设备平台 + iOS 安装能力」翻译成一段安装说明。
+// 抽成纯函数避免在 JSX 里堆三层三元表达式，新增平台时只改这里。
+function installHelpText(
+  build: DownloadBuild,
+  hasIOSInstall: boolean,
+  devicePlatform: Platform | null,
+): string {
+  if (build.platform === 'ios') {
+    return hasIOSInstall
+      ? '请在 iPhone / iPad 的 Safari 中打开此页，点击「安装 iOS 应用」并按系统提示确认。从飞书或微信内打开时，请使用浏览器菜单转到 Safari。系统安装可能在后台进行，可返回主屏幕查看进度。'
+      : '当前链接暂未提供 iOS 在线安装。下载 IPA 文件不会直接在手机上安装 App，请向发布方获取在线安装链接。';
+  }
+  if (build.platform === 'android') {
+    return devicePlatform === 'harmony'
+      ? '当前为 HarmonyOS NEXT：请先安装「卓易通」，把下载的 APK 通过卓易通导入安装。容器内推送、支付、文件访问等功能可能受限；长期建议向发布方获取 HAP 包。'
+      : '下载完成后打开 APK 文件。如系统提示禁止安装未知应用，请确认来源可信，再为当前浏览器或文件管理器开启安装权限。';
+  }
+  return '下载完成后按系统指引安装。如提示应用来源未知，请先向发布方确认来源可信。';
+}
+
 export function DownloadPage(): JSX.Element {
   const copyText = useCopyText();
   const mobile = useMediaQuery('(max-width: 760px)');
@@ -1040,17 +1060,7 @@ export function DownloadPage(): JSX.Element {
       <DetailDrawer open={sheet === 'help'} title="安装帮助" onClose={() => setSheet(null)}>
         <div className="download-help-content">
           <h3>{platform} 安装说明</h3>
-          <p>
-            {build.platform === 'ios'
-              ? selectedBuild?.iosInstallUrl
-                ? '请在 iPhone / iPad 的 Safari 中打开此页，点击「安装 iOS 应用」并按系统提示确认。从飞书或微信内打开时，请使用浏览器菜单转到 Safari。系统安装可能在后台进行，可返回主屏幕查看进度。'
-                : '当前链接暂未提供 iOS 在线安装。下载 IPA 文件不会直接在手机上安装 App，请向发布方获取在线安装链接。'
-              : build.platform === 'android'
-                ? devicePlatform === 'harmony'
-                  ? '当前为 HarmonyOS NEXT：请先安装「卓易通」，把下载的 APK 通过卓易通导入安装。容器内推送、支付、文件访问等功能可能受限；长期建议向发布方获取 HAP 包。'
-                  : '下载完成后打开 APK 文件。如系统提示禁止安装未知应用，请确认来源可信，再为当前浏览器或文件管理器开启安装权限。'
-                : '下载完成后按系统指引安装。如提示应用来源未知，请先向发布方确认来源可信。'}
-          </p>
+          <p>{installHelpText(build, !!selectedBuild?.iosInstallUrl, devicePlatform)}</p>
           {build.platform === 'ios' ? (
             <>
               <h3>iOS 安装结果</h3>
