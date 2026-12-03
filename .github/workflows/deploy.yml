@@ -31,12 +31,15 @@ jobs:
       NODE_OPTIONS: ""
     steps:
       - name: 同步到最新提交
-        # server/public/index.html 是被跟踪的构建产物，每次 make build 都会改写它；
-        # 不先还原，后续 pull 会因「本地改动会被覆盖」直接失败——第二次部署必挂。
+        # 部署机是只读副本，不承载任何本地修改：fetch + reset 是唯一可靠的同步方式。
+        # 以前只还原 index.html 再 pull，一旦 runner 上出现别的本地改动或分叉，
+        # 部署会连续卡在「同步」这一步，而构建和健康检查根本不会执行。
+        # 同时清掉被忽略的旧 assets，避免每次构建累积旧 chunk 占满磁盘。
         run: |
           cd "$HOME/Projects/dandelion"
-          git checkout -- server/public/index.html
-          git pull --ff-only
+          git fetch --prune origin main
+          git reset --hard origin/main
+          git clean -fdX server/public
           echo "部署提交：$(git rev-parse --short HEAD)"
 
       - name: 构建并重启服务
