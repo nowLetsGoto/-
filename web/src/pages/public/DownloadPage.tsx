@@ -269,14 +269,22 @@ function DeviceDownloadAction({
     return <DownloadLink build={build} disabled={disabled} onClick={onDownload} />;
   }
   const label = platformLabel(devicePlatform);
-  // NEXT 没有 Android 兼容层，APK 下载了也装不上；这里必须明确指向 HAP。
+  // NEXT 没有 Android 兼容层。卓易通提供容器兼容，可作为过渡方案：
+  // 允许下载 APK，但必须由用户在卓易通内导入，不能像原生系统那样直接安装。
   if (devicePlatform === 'harmony' && !target) {
     return (
       <div className="download-device-match">
-        <p>当前为 HarmonyOS NEXT，Android 包无法安装；请发布 HAP 包。</p>
-        <Button className="download-install" type="button" disabled>
-          暂无 鸿蒙 包
-        </Button>
+        <p>
+          当前为 HarmonyOS NEXT：可下载 Android 包，但需先安装「卓易通」， 再在卓易通内导入 APK。
+        </p>
+        {build.platform === 'android' ? (
+          <DownloadLink build={build} disabled={disabled} onClick={onDownload} />
+        ) : (
+          <Button className="download-install" type="button" disabled>
+            暂无 鸿蒙 包
+          </Button>
+        )}
+        <p>容器内推送、支付、文件访问等功能可能受限；长期建议使用 HAP 包。</p>
       </div>
     );
   }
@@ -1038,7 +1046,9 @@ export function DownloadPage(): JSX.Element {
                 ? '请在 iPhone / iPad 的 Safari 中打开此页，点击「安装 iOS 应用」并按系统提示确认。从飞书或微信内打开时，请使用浏览器菜单转到 Safari。系统安装可能在后台进行，可返回主屏幕查看进度。'
                 : '当前链接暂未提供 iOS 在线安装。下载 IPA 文件不会直接在手机上安装 App，请向发布方获取在线安装链接。'
               : build.platform === 'android'
-                ? '下载完成后打开 APK 文件。如系统提示禁止安装未知应用，请确认来源可信，再为当前浏览器或文件管理器开启安装权限。'
+                ? devicePlatform === 'harmony'
+                  ? '当前为 HarmonyOS NEXT：请先安装「卓易通」，把下载的 APK 通过卓易通导入安装。容器内推送、支付、文件访问等功能可能受限；长期建议向发布方获取 HAP 包。'
+                  : '下载完成后打开 APK 文件。如系统提示禁止安装未知应用，请确认来源可信，再为当前浏览器或文件管理器开启安装权限。'
                 : '下载完成后按系统指引安装。如提示应用来源未知，请先向发布方确认来源可信。'}
           </p>
           {build.platform === 'ios' ? (
