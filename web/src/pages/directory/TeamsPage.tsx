@@ -6,7 +6,7 @@
  *       「新建 / 编辑」按 directory.write 隐藏，真正能不能写由服务端判定。
  */
 import { Link, useNavigate } from 'react-router-dom';
-import type { TableColumnsType } from '@seakoi/console-kit';
+import type { TableColumnsType } from '@seakoi/design';
 import type { Team } from '../../api/teams';
 import { deleteTeam } from '../../api/teams';
 import { ChipList } from '../../components/ChipList';

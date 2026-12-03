@@ -7,7 +7,7 @@
  *       Upload 仅负责选文件；合法文件返回 false、非法文件返回 LIST_IGNORE，禁止库自动上传。
  */
 import { useState } from 'react';
-import { Upload } from '@seakoi/console-kit';
+import { Upload } from '@seakoi/design';
 import { Button } from './Controls';
 import type { Platform } from '../api/builds';
 import { acceptFile, formatBytes, platformFromFileName } from '../utils/format';

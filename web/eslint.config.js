@@ -29,18 +29,19 @@ export default tseslint.config(
   // 浏览器全局与 React 生态规则。
   {
     files: ['src/**/*.{ts,tsx}'],
+    plugins: { 'react-hooks': reactHooks },
     languageOptions: {
       globals: { ...globals.browser },
     },
     rules: {
+      // corebox 要求 Hooks 5.x；使用该版本提供的推荐规则适配 flat config。
+      ...reactHooks.configs.recommended.rules,
       // TS 自己会查未定义标识符，避免与 no-undef 重复误报。
       'no-undef': 'off',
       // 现有代码在 state 初始化处常用 `'' as ''` 固定字面量类型，不强制改 `as const`。
       '@typescript-eslint/prefer-as-const': 'off',
     },
   },
-  ...reactHooks.configs['flat/recommended'],
-
   // 只约束 TSX 的组件导出；允许同文件导出常量，避免与现有写法冲突。
   {
     files: ['src/**/*.tsx'],

@@ -11,7 +11,7 @@
  * 本页只负责渲染拿到的数据，因此同一个页面在两种身份下都成立。
  */
 import { useEffect, useState } from 'react';
-import type { TableColumnsType } from '@seakoi/console-kit';
+import type { TableColumnsType } from '@seakoi/design';
 import { errorMessage } from '../../api/client';
 import type { AuditLog } from '../../api/audit';
 import { listAuditLogs } from '../../api/audit';

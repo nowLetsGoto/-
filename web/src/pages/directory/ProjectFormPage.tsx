@@ -6,7 +6,7 @@
  * 边界：项目标识是 URL 段，创建后只读；列表与表单是两个独立路由。
  */
 import { useEffect, useState } from 'react';
-import { Upload } from '@seakoi/console-kit';
+import { Upload } from '@seakoi/design';
 import { useNavigate, useParams } from 'react-router-dom';
 import type { ProjectInput } from '../../api/projects';
 import { createProject, getProject, updateProject } from '../../api/projects';

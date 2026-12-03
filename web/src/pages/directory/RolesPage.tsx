@@ -8,7 +8,7 @@
  */
 import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import type { TableColumnsType } from '@seakoi/console-kit';
+import type { TableColumnsType } from '@seakoi/design';
 import { errorMessage } from '../../api/client';
 import type { Role } from '../../api/roles';
 import { deleteRole, listRoles } from '../../api/roles';

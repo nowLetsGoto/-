@@ -7,7 +7,7 @@
  *       真正能不能写由服务端判定——按钮隐藏只是体验，不是安全边界。
  */
 import { Link, useNavigate } from 'react-router-dom';
-import type { TableColumnsType } from '@seakoi/console-kit';
+import type { TableColumnsType } from '@seakoi/design';
 import type { Person } from '../../api/people';
 import { deletePerson } from '../../api/people';
 import { ChipList } from '../../components/ChipList';

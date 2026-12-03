@@ -3,7 +3,7 @@
  * 输入：受控页码、每页条数、总数及切页回调；输出：分页导航。
  * 边界：不请求数据、不切片、不管理 URL；空列表由页面空态负责。
  */
-import { Pagination } from '@seakoi/console-kit';
+import { Pagination } from '@seakoi/design';
 import { PAGE_SIZE_OPTIONS } from '../hooks/usePageState';
 
 interface PagePaginationProps {

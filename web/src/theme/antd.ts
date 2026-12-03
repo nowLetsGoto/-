@@ -5,7 +5,7 @@
  * 边界：颜色值必须与 styles.scss 的 CSS 变量保持一致（antd 在 CSS-in-JS 里拿不到 var()，
  *       所以这里是一份显式镜像）；改主色时两处一起改。
  */
-import type { ThemeConfig } from '@seakoi/console-kit';
+import type { ThemeConfig } from '@seakoi/design';
 
 /** 与 styles.scss :root 一一对应的色板（antd 需要字面量，不能用 CSS 变量）。 */
 const palette = {
@@ -54,7 +54,7 @@ export const antdTheme: ThemeConfig = {
     controlHeight: 34,
   },
   components: {
-    // 适配 console-kit 基础控件，保持原有轻量按钮与输入框的密度。
+    // 适配 design 基础控件，保持原有轻量按钮与输入框的密度。
     Button: {
       defaultShadow: 'none',
       primaryShadow: 'none',

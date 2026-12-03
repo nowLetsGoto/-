@@ -13,14 +13,14 @@ Dandelion 是内部多环境 App 包分发平台：上传 `.apk` / `.ipa`，按�
 - `api/openapi.yaml` = 跨语言契约唯一事实来源。
 - `server/internal/repository/schema.sql` = DDL 唯一事实来源，编译进二进制，启动幂等执行。
 - 不新建第二套配置系统、第二套 HTTP 客户端、第二份权限目录。
-- **UI 组件统一使用 `@seakoi/console-kit` 根入口命名导出**；禁止使用缺失 JS 的 `/antd` 子路径。
+- **UI 组件统一使用 `@seakoi/design` 根入口命名导出**；禁止使用未公开导出的 `/antd` 子路径。
 
 ## 1. 技术栈与命令
 
 | 层 | 技术 |
 | --- | --- |
 | 后端 | Go 1.24、`net/http` + chi v5、pgx/v5、PostgreSQL 16 |
-| 前端 | React 18、TypeScript、Vite 5、原生 CSS 变量；UI 组件统一来自 `@seakoi/console-kit` 根入口命名导出 |
+| 前端 | React 18、TypeScript、Vite 5、原生 CSS 变量；UI 组件统一来自 `@seakoi/design` 根入口命名导出 |
 | 鉴权 | PBKDF2-HMAC-SHA256 密码、带版本与模式的 HMAC 无状态令牌 |
 | 构建 | 前端产物先写入 `server/public/`，再由 Go `//go:embed public/*` 打成单二进制 |
 
@@ -189,15 +189,16 @@ main.tsx（挂载） → App
 
 ## 6. UI 规范
 
-- **UI 组件库统一从 `@seakoi/console-kit` 根入口的命名导出获取**，当前已覆盖 Table / Drawer / Modal / Select / Button / Input / TextArea / Checkbox / Radio / Upload / ConfigProvider / zhCN / QRCode 及表格与主题类型。业务代码 **不直接 import `antd` 或 `qrcode.react`**。
-- `console-kit@0.5.16` 的 `./antd` 子入口在 npm 包中**只有 .d.ts、没有 JS**，Vite 无法解析；**禁止使用该子路径**。根入口可用，已通过 `vite.config.ts` 的 `manualChunks['console-kit']` 独立拆包，避免业务代码更新导致组件库重新下载。
-- `antd` 仅保留为 console-kit 的 peer 依赖与 Vite 的 chunk 名；新增组件一律先查 console-kit 根入口，没有合适能力才写自定义组件。
+- **UI 组件库统一从 `@seakoi/design` 根入口的命名导出获取**，当前已覆盖 Table / Drawer / Modal / Select / Button / Input / TextArea / Checkbox / Radio / Upload / ConfigProvider / zhCN / QRCode 及表格与主题类型。业务代码 **不直接 import `antd` 或 `qrcode.react`**。
+- 当前使用 `@seakoi/design@0.5.38`，组件从根入口导出；包未开放 `./antd` 子入口，**禁止使用该子路径**。根入口已通过 `vite.config.ts` 的 `manualChunks['design']` 独立拆包，避免业务代码更新导致组件库重新下载。
+- 组件库要求 `antd=5.25.4`、`bignumber.js ^9.3.1`；`@seakoi/corebox` 要求 `eslint-plugin-react-hooks ^5.2.0`。升级时必须同时核对 peer 约束并更新锁文件，使用正常 `npm ci` 验证安装。
+- `antd` 仅保留为 design 的 peer 依赖与 Vite 的 chunk 名；新增组件一律先查 design 根入口，没有合适能力才写自定义组件。
 - 业务页面不直接散用组件库裸控件：Table / Drawer / Modal / Select 仍经 `components/` 的四个封装使用，便于统一主题、空态、分页与安全交互；ConfigProvider / zhCN 只在 `main.tsx` 装配，ThemeConfig 只在 `theme/antd.ts` 映射。
 - 基础按钮/输入控件经 `components/Controls.tsx` 适配：原生 `type` 映射为库按钮的 `htmlType`，输入框 `trim=false`，防止改变表单提交语义或裁剪密码；Checkbox/Radio 用库自带 label，不再外套 label。
 - **筛选/切换类 tab 一律用 `Controls.Segmented`**（泛型封装库的 `Segmented<T extends string>`），class 为 `app-segmented`。历史上手写的 `.segment` / `.env-switch` / `.env-option` 已整组删除，其 `align-items: baseline` 正是「字体没有垂直居中」的根因，禁止再引入等价写法。
 - 文件选择使用 `Upload.Dragger`，`beforeUpload` 返回 false（非法文件返回 `LIST_IGNORE`），禁止库自动上传；页面仍通过唯一 stage 接口上传一次。
 - HTML `form`、路由 `Link`、下载链接及说明性表格保留语义元素，不因引入库而改变提交/导航行为。
-- 二维码统一用 console-kit 的 `QRCode`（`errorLevel` / `color` / `bgColor`），不再使用 `qrcode.react`。
+- 二维码统一用 design 的 `QRCode`（`errorLevel` / `color` / `bgColor`），不再使用 `qrcode.react`。
 - 主题主色 `#0369a1`；改主色必须同步三处：`styles.css` 的 `:root`、`pages/login/login.css` 的 `--login-*`、`theme/antd.ts` 的 palette（antd CSS-in-JS 读不到 CSS 变量）。
 - 主色用于可点击/强调文字；不默认加下划线，悬停时加深并显示下划线。高危操作使用琥珀色，不与主色混淆。
 - 列表默认服务端分页；空列表交给空态卡片，不挂分页条。数据量少的列表也常驻分页条，避免误以为"不支持分页"。
@@ -220,7 +221,7 @@ main.tsx（挂载） → App
 | 改权限 | `contract.Permissions` → 内置角色默认权限 → 前端权限文案 → 接口上的 `RequirePermission` → 测试 |
 | 把某功能收归超管 | 路由挪进 `admin` 组（`RequireSuperAdmin`）→ 从 `contract.Menus` 移除该菜单 → 删权限点 → `ReconcilePermissions` 自动清库 → 前端去掉菜单项 |
 | 把某能力改为「只看身份」 | 路由用 `RequireMinLevel` 而非 `RequirePermission` → 前端用 `atLeastLevel` 而非 `can` → 同步该页只读态判定（**别只改路由**） |
-| 引入 UI 组件 | 从 `@seakoi/console-kit` 根入口按命名导出引入；通用控件放进 `components/` 封装，页面不散用裸控件；禁止直接 import antd / qrcode.react |
+| 引入 UI 组件 | 从 `@seakoi/design` 根入口按命名导出引入；通用控件放进 `components/` 封装，页面不散用裸控件；禁止直接 import antd / qrcode.react |
 | 新增 tab / 分段筛选 | 用 `Controls.Segmented`，不要手写 `.segment` 一类样式；选项文案与说明放 `utils/format.ts` 统一供多处复用 |
 | 改登录/令牌 | `handler/login`、`service/login`、`middleware/login`、`api/session.ts`、OpenAPI；改载荷格式会让旧令牌失效，需明确告知用户重新登录 |
 
@@ -240,7 +241,7 @@ make build
 - [ ] handler 无 SQL、repository 无业务、service 无 HTTP、components 无 fetch、pages 无互引。
 - [ ] 新增接口已注册路由、鉴权中间件和权限点，不只是写了 handler。
 - [ ] 新增列表明确是服务端分页还是前端分页，分页参数已进 URL。
-- [ ] 新增 UI 来自 `@seakoi/console-kit` 根入口；没有直接 import antd 或 qrcode.react，也没有使用失效的 `/antd` 子路径。
+- [ ] 新增 UI 来自 `@seakoi/design` 根入口；没有直接 import antd 或 qrcode.react，也没有使用失效的 `/antd` 子路径。
 - [ ] 新增文件有"职责 / 输入 / 输出 / 边界"中文注释。
 - [ ] 没有新占位代码、重复实现、第二份权限目录或第二处 URL 拼接。
 - [ ] 危险操作有确认与影响面说明；审计记录写入正确。

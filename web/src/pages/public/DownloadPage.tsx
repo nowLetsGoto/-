@@ -7,7 +7,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { MouseEvent } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
-import { Collapse, QRCode } from '@seakoi/console-kit';
+import { Collapse, QRCode } from '@seakoi/design';
 import type { DownloadBuild, Environment, Platform, PublicBuildVersion } from '../../api/builds';
 import { isShareableUrl, recordSharedDownload } from '../../api/builds';
 import { Button, Radio, Segmented } from '../../components/Controls';

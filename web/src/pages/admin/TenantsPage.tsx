@@ -12,7 +12,7 @@
  */
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import type { TableColumnsType } from '@seakoi/console-kit';
+import type { TableColumnsType } from '@seakoi/design';
 import { errorMessage } from '../../api/client';
 import type { Tenant, TenantStatus } from '../../api/tenants';
 import { deleteTenant, listTenants, setTenantStatus } from '../../api/tenants';

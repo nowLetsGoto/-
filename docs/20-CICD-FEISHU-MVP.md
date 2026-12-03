@@ -236,3 +236,5 @@ flowchart TD
 2026-12-03：实施阶段的 32 项离线用例通过；对应验证脚本和 Makefile 测试入口随后按要求移除，此记录仅表示当时的验证结果。actionlint 工作流检查、Python 语法检查、前端类型检查与构建通过；`make gen:api` 后生成类型无差异。新增 `.github/actionlint.yaml` 声明自建 runner 的 `dandelion` 标签。
 
 使用临时安装并核验官方 SHA-256 的 Go 1.24.13 补跑，`make test` 与 `make build` 均通过，生成 macOS arm64 单二进制。默认测试不包含需要 PostgreSQL 的 integration 标签用例。Go 依赖经可访问的镜像下载，未修改项目依赖或系统 Go 配置。真实发布和飞书群送达结果以 GitHub Actions 运行记录及群消息为准。
+
+首次真实运行 `deploy #20` 的开始构建、最终失败通知均已送达，构建人显示正确。准备阶段因前端 peer 依赖版本冲突而停止，尚未构建或替换线上运行文件。随后改用 `@seakoi/design@0.5.38`，同步组件引用和锁文件，并按新包要求对齐 `antd=5.25.4`、`bignumber.js ^9.3.1` 与 `eslint-plugin-react-hooks ^5.2.0`。正常 `npm ci`、`make lint`、`make test`、`make build` 均通过，契约生成物无差异；构建产物的登录页可正常加载，浏览器控制台未发现警告或错误。完整成功发布仍需在后续 Actions 运行中确认。

@@ -41,10 +41,10 @@ export default defineConfig(({ mode }) => {
       emptyOutDir: true,
       rollupOptions: {
         output: {
-          // 组件库单独拆包：antd 与 console-kit 体积大且极少变动，业务代码更新不会让它们重新下载。
+          // 组件库单独拆包：antd 与 design 体积大且极少变动，业务代码更新不会让它们重新下载。
           manualChunks: {
             antd: ['antd'],
-            'console-kit': ['@seakoi/console-kit'],
+            design: ['@seakoi/design'],
           },
         },
       },

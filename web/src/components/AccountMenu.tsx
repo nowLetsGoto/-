@@ -8,7 +8,7 @@
  */
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Popover } from '@seakoi/console-kit';
+import { Popover } from '@seakoi/design';
 import { clearSession, readSession } from '../api/session';
 import { clearMe, useMe } from '../hooks/useMe';
 import { MODE_HINTS, MODE_LABELS } from '../utils/format';

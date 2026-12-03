@@ -10,8 +10,8 @@ import {
   Checkbox as KitCheckbox,
   Radio as KitRadio,
   Segmented as KitSegmented,
-} from '@seakoi/console-kit';
-import type { SegmentedProps } from '@seakoi/console-kit';
+} from '@seakoi/design';
+import type { SegmentedProps } from '@seakoi/design';
 import type { ButtonHTMLAttributes, ComponentProps } from 'react';
 
 export function Button({

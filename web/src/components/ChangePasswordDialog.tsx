@@ -7,7 +7,7 @@
  *       都由服务端判定；成功后旧令牌立即失效，因此这里绝不能让调用方继续留在原页面。
  */
 import { useState } from 'react';
-import { Modal } from '@seakoi/console-kit';
+import { Modal } from '@seakoi/design';
 import { errorMessage } from '../api/client';
 import { changeOwnPassword } from '../api/me';
 import { Input } from './Controls';

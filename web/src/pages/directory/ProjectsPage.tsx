@@ -8,7 +8,7 @@
  */
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import type { TableColumnsType } from '@seakoi/console-kit';
+import type { TableColumnsType } from '@seakoi/design';
 import type { Project } from '../../api/projects';
 import { deleteProject } from '../../api/projects';
 import { readSession } from '../../api/session';
