@@ -71,8 +71,10 @@ export function StorageUsageBar(): JSX.Element | null {
         <div className="storage-usage-fill" style={{ width: `${percent}%` }} />
       </div>
       <p className="storage-usage-hint">
+        {/* danger 态也必须显示版本数：管理员最想知道的是「已经堆了多少个版本」，
+            只留一句「将被移出」反而看不出超额多少，也无从判断该删几个。 */}
         {level === 'danger'
-          ? '已超出配额，最早的版本将被移出对象存储'
+          ? `已超出配额，最早的版本将被移出对象存储 · 版本 ${usage.r2BuildCount}/${usage.maxVersions}`
           : `还可上传约 ${usage.estimatedUploads} 个包 · 版本 ${usage.r2BuildCount}/${usage.maxVersions}`}
         {usage.pendingCount > 0 ? ` · ${usage.pendingCount} 个待同步` : ''}
         {usage.failedCount > 0 ? ` · ${usage.failedCount} 个同步失败` : ''}

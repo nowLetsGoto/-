@@ -176,16 +176,29 @@ BEGIN
     -- 拉回失败原因：失败时卡片要显示可读的红字提示，
     -- 而不只是一个红色图标——"为什么没下载成功"是管理员唯一能据此行动的信息。
     EXECUTE format($q$ALTER TABLE %I.builds ADD COLUMN IF NOT EXISTS local_error TEXT NOT NULL DEFAULT ''$q$, s);
-    -- 存量回填：已有 r2_key 的包，其对象就在桶里，用 file_size 作为占用估值为起点。
-    -- 只填 r2_bytes=0 的行，重复执行不会覆盖 Worker 后续测得的精确值。
-    EXECUTE format($q$
-      UPDATE %I.builds SET r2_bytes = file_size
-      WHERE r2_key IS NOT NULL AND r2_key <> '' AND r2_bytes = 0
-    $q$, s);
     -- 有 r2_key 说明对象已上传成功，状态随之收敛，避免 Worker 反复重试。
+    -- 必须排在字节回填之前：回填只认 synced，这些包应先被认作 synced 才拿得到估值。
     EXECUTE format($q$
       UPDATE %I.builds SET r2_state = 'synced'
       WHERE r2_key IS NOT NULL AND r2_key <> '' AND r2_state = 'pending'
+    $q$, s);
+    -- 存量回填：已有 r2_key 的包，其对象就在桶里，用 file_size 作为占用估值为起点。
+    -- 只填 r2_bytes=0 的行，重复执行不会覆盖 Worker 后续测得的精确值。
+    --
+    -- 为什么必须带 r2_state='synced'：淘汰（MarkEvicted）为了支持重推会保留 r2_key，
+    -- 同时把 r2_bytes 清零；而本段每次启动都会执行。若只按「有 key」回填，
+    -- 每重启一次就把已淘汰的包的字节数填回来，用量只增不减
+    -- （线上一度 86 条 evicted 被填回 16.5GB，容量条常显「已超出配额」）。
+    EXECUTE format($q$
+      UPDATE %I.builds SET r2_bytes = file_size
+      WHERE r2_state = 'synced' AND r2_key IS NOT NULL AND r2_key <> '' AND r2_bytes = 0
+    $q$, s);
+    -- 不变量兜底：「非 synced 不占 R2 预算」——evicted/pending/failed 的 r2_bytes 应恒为 0。
+    -- 历史数据与上一版不带状态条件的回填都曾把它填上，这里每次启动幂等归零，
+    -- 让升级重启就能自动修复存量，无需人工执行 SQL。
+    EXECUTE format($q$
+      UPDATE %I.builds SET r2_bytes = 0
+      WHERE r2_state <> 'synced' AND r2_bytes <> 0
     $q$, s);
   END LOOP;
 END $$;

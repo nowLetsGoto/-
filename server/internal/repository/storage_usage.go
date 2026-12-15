@@ -58,22 +58,30 @@ type StorageUsage struct {
 func (r *BuildRepository) StorageUsageOf(ctx context.Context, tenantID string) (StorageUsage, error) {
 	// 表名来自 Partition 常量，非用户输入，拼接安全；不能用 const 是因为 r.table 是运行时值。
 	// 状态比较用参数绑定，避免把枚举值散落成裸字符串——改一处忘另一处是这类统计最常见的错。
+	// 统计口径只认 r2_state='synced'。
+	//
+	// 为什么不能只看 r2_bytes > 0：被淘汰（evicted）的行会保留 r2_key，
+	// 而历史上不带状态条件的存量回填曾把它们的 r2_bytes 填回 file_size，
+	// 于是「已移出对象存储」的包仍在虚增用量（线上虚高到 16.5GB/9GB）。
+	// 现在 schema 每次启动都会把非 synced 归零，但这是兜底而非前提——
+	// 统计侧按状态过滤才是与淘汰判定一致的口径，不能依赖数据恰好干净。
 	totals := `
-SELECT COALESCE(SUM(b.r2_bytes), 0),
+SELECT COALESCE(SUM(b.r2_bytes) FILTER (WHERE b.r2_state = $2), 0),
        COUNT(*),
-       COUNT(*) FILTER (WHERE b.r2_bytes > 0),
        COUNT(*) FILTER (WHERE b.r2_state = $2),
        COUNT(*) FILTER (WHERE b.r2_state = $3),
-       COALESCE(SUM(b.file_size) FILTER (WHERE b.local_state = $4), 0),
-       COUNT(*) FILTER (WHERE b.local_state = $4),
-       COUNT(*) FILTER (WHERE b.local_state <> $4)
+       COUNT(*) FILTER (WHERE b.r2_state = $4),
+       COALESCE(SUM(b.file_size) FILTER (WHERE b.local_state = $5), 0),
+       COUNT(*) FILTER (WHERE b.local_state = $5),
+       COUNT(*) FILTER (WHERE b.local_state <> $5)
 FROM ` + r.table + ` b
 JOIN ` + r.project + ` p ON p.id = b.project_id
 WHERE p.tenant_id = $1`
 
 	var usage StorageUsage
 	err := r.db.QueryRowContext(ctx, totals, tenantID,
-		contract.R2StatePending, contract.R2StateFailed, contract.LocalPresent).Scan(
+		contract.R2StateSynced, contract.R2StatePending, contract.R2StateFailed,
+		contract.LocalPresent).Scan(
 		&usage.TotalBytes, &usage.BuildCount, &usage.R2BuildCount,
 		&usage.PendingCount, &usage.FailedCount,
 		&usage.LocalBytes, &usage.LocalBuilds, &usage.LocalMissing)
@@ -91,18 +99,20 @@ WHERE p.tenant_id = $1`
 
 // storageGroupsOf 按"项目 / 环境 / 平台"分组统计占用。
 //
-// 只列仍有 R2 占用的组：已被淘汰的包不再消耗空间，列出来只会让
-// 管理员误以为还要清理。
+// 只列仍占用 R2 的组：已被淘汰的包不再消耗空间，列出来只会让
+// 管理员误以为还要清理。因此条件是 r2_state='synced' 且 r2_bytes > 0——
+// 状态条件与 totals 同源（$2 传 R2StateSynced），两处口径不能各写一半：
+// 分组明细的合计若与总量对不上，管理员就没法判断该清理哪个项目。
 func (r *BuildRepository) storageGroupsOf(ctx context.Context, tenantID string) ([]UsageGroup, error) {
 	query := `
 SELECT p.key, b.environment, b.platform, COUNT(*), SUM(b.r2_bytes)
 FROM ` + r.table + ` b
 JOIN ` + r.project + ` p ON p.id = b.project_id
-WHERE p.tenant_id = $1 AND b.r2_bytes > 0
+WHERE p.tenant_id = $1 AND b.r2_state = $2 AND b.r2_bytes > 0
 GROUP BY p.key, b.environment, b.platform
 ORDER BY SUM(b.r2_bytes) DESC`
 
-	rows, err := r.db.QueryContext(ctx, query, tenantID)
+	rows, err := r.db.QueryContext(ctx, query, tenantID, contract.R2StateSynced)
 	if err != nil {
 		return nil, fmt.Errorf("统计分组用量失败: %w", err)
 	}
