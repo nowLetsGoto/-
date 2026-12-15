@@ -2,6 +2,9 @@
 
 > 2026-11-26 · 依据用户 Q1—Q10 的答复整理
 > 状态：决策已定，但 Q3 存在必须解决的设计冲突，见 §2
+>
+> **⚠️ 本文前半为 2026-11-26 的历史决策记录（保留原样，便于追溯）。**
+> **与下文冲突的现行实现口径见文末「2026-12-15 修订：留存规则与人工删除」——淘汰规则、人工删除语义、自动补传行为均已更新，以该节为准。**
 
 ## 1. 已确认的决策
 
@@ -397,3 +400,68 @@ WHERE p.tenant_id = $1 AND b.r2_state = 'synced'
 | pin 接口 | ⏸ 决定不做 | 见上 |
 | 反向同步 | ⏸ 决定不做 | 见上 |
 | 上传配额预检 | ⚠ 已知缺口 | 见上 |
+
+---
+
+# 2026-12-15 修订：留存规则与人工删除（现行实现口径）
+
+> 对应实现：`server/internal/service/build_retention.go`、`build_evict.go`、`build_mutation.go`、`build_r2.go`、`repository/build_retention.go`、`handler/build_mutation.go`、`web/src/pages/distribution/PackagesPage.tsx`
+> 本节与上文冲突之处，**一律以本节为准**。
+
+## 1. 淘汰规则：两条规则并行，结果取并集
+
+巡检节奏与候选集不变：服务启动立即跑一轮 + 每 **2 小时**一轮（`retention_worker.go`），遍历租户 × team/solo 分区；候选集仍是 `r2_state = 'synced' AND r2_bytes > 0` 的包（`pending` / `evicted` 不参与）。
+
+### 1.1 配额规则（原 `PlanRetention`，逻辑未改）
+
+- 每租户 **66 个版本** + **9 GiB** 两条约束同时生效；
+- 固定包（`pin_kind` 非空）直接保留、不参与竞争，但占用额度；
+- 其余按「最近被下载（`last_accessed_at`）→ 最近上传（`created_at`）」排序，从队首保留，直到任一约束被打破，**从这一条起剩余全部淘汰**（一次截断，不是逐个比较）；
+- **配额统计全部环境**：test / hotfix / pre / prd 一并计入。
+
+### 1.2 非 test 超期规则（新增 `PlanPlatformAgeEviction`）
+
+- 只处理 `environment != test` 的包；**test 包不参与此规则**（仍受配额规则约束）；
+- 按端（android / ios / harmony）分组，每组取该端**所有非 test 包（含固定包）中最大的 `created_at`** 作为 anchor；
+- `cutoff = anchor.AddDate(0, -4, 0)`（常量 `retentionAgeMonths = 4`）；
+- 非 test 且 `created_at.Before(cutoff)` 的包进入淘汰；**固定包豁免**（但可参与定 anchor）；
+- 每端至少保住最新的那个包，窗口随该端下一次发布向后滚动；某端没有任何非 test 包则无动作；
+- 边界是严格的 `Before`：恰好等于 cutoff 的包保留；
+- anchor 范围是「租户 × 端」，同一公司多个应用在同一端共用一条时间线。
+
+### 1.3 合并与执行
+
+- `PlanTenantEviction(candidates)` = `PlanRetention(candidates).Evict` ∪ `PlanPlatformAgeEviction(candidates)`，按 ID 去重（同一个包命中两条规则只处理一次）；
+- 执行路径不变：`ensureLocalCopy` 安全闸（本机须存在且大小吻合，否则 `PullLocal`，仍失败则跳过）→ `DeleteObject` → 批量 `MarkEvicted`（`r2_state='evicted'`、`r2_bytes=0`、`r2_synced_at=NULL`，**`r2_key` 保留**）；
+- 只删 R2 对象：数据库行、本机文件、下载次数、分享授权保留；下载自动回落本机流式，卡片保留并显示「同步到 R2」。
+- 淘汰与人工清理共用 `deleteR2ObjectWithLocalCopy`（安全闸 + 删对象），避免两处语义漂移。
+
+### 1.4 自动补传只服务 pending / failed
+
+- `syncToR2Async` 入口拦截 `r2_state == 'evicted'`：下载（`ResolveFile` / `ResolveSharedFile`）不再把已淘汰 / 已人工清空的包自动推回 R2；
+- `evicted` 只能由管理员点「同步到 R2」（`POST /api/v1/builds/{id}/sync-to-r2`，`build_resync.go` 独立实现）重推；
+- `pending` / `failed`（从未成功上传过）的包仍会在下载时自动补传一次。
+
+## 2. 人工删除：两档强度
+
+`DELETE /api/v1/builds/{id}`（需 `build.delete`），由 query 参数 `deleteLocal` 区分：
+
+| `deleteLocal` | 行为 | 审计动作 |
+| --- | --- | --- |
+| 缺省 / `false` | **只清 R2 对象**：校验 `synced` 且 `r2_key` 非空、租户已配置 R2 → 过安全闸 → `DeleteObject` 成功 → `MarkEvicted`。不删数据库行、不删本机文件、不动分享授权；卡片保留并显示「同步到 R2」 | `build.r2_cleared` |
+| `true` | 原彻底删除：删数据库行（分享授权级联）→ 删本机文件 → 删 R2 对象；下载页与分享链接失效 | `build.deleted` |
+
+- 默认模式的 400 拒绝条件：包当前不在对象存储中（`pending` / `evicted`）、租户未配置对象存储、本机缺可用副本且拉回失败（此时保留 R2 对象，避免出现「R2 删了、本机也没有」的不可恢复状态）；
+- 非法 `deleteLocal`（非布尔值）→ 400「deleteLocal 必须是布尔值」；
+- 老客户端不传参数即走「只清 R2」这一更安全的默认；
+- 前端删除确认弹窗新增复选框「同时删除本机安装包与版本记录」，**默认不勾选、每次打开弹窗重置**；标题 / 主按钮 / 说明 / 警告 / 成功提示随勾选态切换；请求期间禁用勾选与关闭；
+- `r2State === 'evicted'` 时显示「同步到 R2」按钮的既有条件不变。
+
+## 3. 边界与未改项
+
+- 未新增状态值、无数据库迁移，完全复用 `evicted`；
+- 上传前仍无配额预检（见上文「已知缺口」），超额后仍靠巡检收敛；
+- `AddDate(0, -4, 0)` 遇月末按 Go 日期规范化（如 6-30 → 3-2），与自然月差 1–2 天；
+- 本机缺少副本且拉不回时：自动淘汰跳过本轮、人工清理返回 400 拒绝；
+- solo 分区无公司归属（`TenantID` 恒为空），R2 本就不生效，默认清理会返回 400「未配置对象存储」；
+- 现有 `docs/18-LOCAL-MIRROR-PLAN.md` 的淘汰执行/重推章节仍与实现一致；其「人工删除」相关表述以本节为准。
