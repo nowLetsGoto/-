@@ -1,29 +1,32 @@
 // build_evict.go · 淘汰的执行器。
 //
-// 职责：把 PlanRetention 的决策落到 R2 与数据库——删对象、清键、留痕。
+// 职责：把淘汰决策（PlanTenantEviction）落到 R2 与数据库——删对象、标记状态、留痕。
 // 输入：一个租户的 id。
 // 输出：本次淘汰的条数；失败逐条记日志，不中断整批。
 // 边界：只删 R2 对象，不删数据库记录——历史版本、下载次数、分享记录全部保留，
 //
 //	用户仍能看到"曾有过这个版本"，只是文件不再占用对象存储。
 //
-// 与 deploy 的关系：淘汰是自动的、按容量规则进行的空间回收；
-// 人工删除（BuildService.Delete）才是真正抹掉记录。两者不可混用。
+// 与彻底删除（BuildService.Delete 且 deleteLocal=true）的区别：
+// 淘汰只回收对象存储空间；彻底删除才会抹掉记录与本机文件。
+// 人工「仅清理对象存储」也走这里的单对象路径，保证两处安全闸与状态落点一致。
 package service
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"os"
 
 	"dandelion/server/internal/contract"
 	"dandelion/server/internal/repository"
+	"dandelion/server/internal/storage"
 )
 
 // EvictTenant 对单个租户执行一次淘汰，返回实际淘汰的条数。
 //
 // 流程刻意分成"算" "删" "标" 三步，且顺序不可交换：
-//  1. 用纯函数算出该淘汰谁（可单测、无副作用）；
+//  1. 用纯函数算出该淘汰谁（配额 + 平台超期取并集，可单测、无副作用）；
 //  2. 逐个删 R2 对象——只有删除成功的才进入第 3 步，
 //     否则标记了却删不掉，会留下"数据库说没有、桶里还在"的幽灵对象；
 //  3. 把删除成功的批量标记为已淘汰。
@@ -53,30 +56,23 @@ func (s *BuildService) EvictTenant(ctx context.Context, mode contract.SessionMod
 			Bytes:          row.R2Bytes,
 			Pinned:         row.PinKind != "",
 			CreatedAt:      row.CreatedAt,
+			Environment:    row.Environment,
+			Platform:       row.Platform,
 			LastAccessedAt: row.LastAccessedAt,
 		})
 	}
 
-	plan := PlanRetention(candidates)
-	if len(plan.Evict) == 0 {
+	victims := PlanTenantEviction(candidates)
+	if len(victims) == 0 {
 		return 0, nil
 	}
 
-	// 逐个删对象：删之前必须确认本机有副本，否则包会彻底消失。
-	evicted := make([]string, 0, len(plan.Evict))
-	for _, candidate := range plan.Evict {
+	// 逐个删对象：删之前必须确认本机有副本，否则包会彻底消失（安全闸在 helper 里）。
+	evicted := make([]string, 0, len(victims))
+	for _, candidate := range victims {
 		row := byID[candidate.ID]
-
-		// 安全闸：R2 对象一旦删除就不可恢复。若本机也没有副本，
-		// 这个包将既无法下载、也无处重建，而数据库里还留着一条指向空文件的记录。
-		// 因此缺副本时先把它拉回本机，拉不回来就跳过本轮——
-		// 宁可让它继续占着 R2 空间，也不能让它变成永久丢失的数据。
-		if !s.ensureLocalCopy(ctx, mode, row) {
-			continue
-		}
-
-		if err := r2.DeleteObject(ctx, row.R2Key); err != nil {
-			log.Printf("淘汰对象失败，跳过 id=%s key=%s err=%v", row.ID, row.R2Key, err)
+		if err := s.deleteR2ObjectWithLocalCopy(ctx, mode, r2, row); err != nil {
+			log.Printf("淘汰跳过 id=%s key=%s err=%v", row.ID, row.R2Key, err)
 			continue
 		}
 		evicted = append(evicted, row.ID)
@@ -91,8 +87,27 @@ func (s *BuildService) EvictTenant(ctx context.Context, mode contract.SessionMod
 		return 0, err
 	}
 	log.Printf("淘汰完成 tenant=%s 释放 %d 个对象，共 %.1f MB",
-		tenantID, len(evicted), float64(bytesOf(plan.Evict))/(1024*1024))
+		tenantID, len(evicted), float64(bytesOf(victims))/(1024*1024))
 	return len(evicted), nil
+}
+
+// deleteR2ObjectWithLocalCopy 删除一个包的 R2 对象，删之前必须确认本机有等价副本。
+//
+// 安全闸：R2 对象一旦删除就不可恢复。若本机也没有副本，这个包将既无法下载、
+// 也无处重建，而数据库里还留着一条指向空文件的记录。因此缺副本时先把它拉回本机，
+// 拉不回来就返回错误并保留 R2 对象——宁可让它继续占着 R2 空间，
+// 也不能让它变成永久丢失的数据。
+//
+// 两个调用方共用这套语义：容量淘汰（失败跳过本条、继续下一轮）与人工清理
+// （失败要把原因如实返回给用户），避免两处各写一遍而逐渐漂移。
+func (s *BuildService) deleteR2ObjectWithLocalCopy(ctx context.Context, mode contract.SessionMode, r2 *storage.R2, row repository.RetentionRow) error {
+	if !s.ensureLocalCopy(ctx, mode, row) {
+		return &contract.ValidationError{Message: "本机缺少可用副本且拉回失败，已保留对象存储中的文件"}
+	}
+	if err := r2.DeleteObject(ctx, row.R2Key); err != nil {
+		return fmt.Errorf("删除对象存储中的文件失败: %w", err)
+	}
+	return nil
 }
 
 // bytesOf 汇总待淘汰对象的字节数，仅用于日志。
@@ -106,8 +121,9 @@ func bytesOf(candidates []RetentionCandidate) int64 {
 
 // ensureLocalCopy 确认包在本机有副本；没有则尝试拉回，返回是否可安全删除 R2 对象。
 //
-// 这是淘汰的安全闸。判据是「文件确实存在且大小相符」，而不是看 local_state：
-// 状态可能因为上次中途崩溃而停在 pulling，也可能因手工清理磁盘而与事实不符。
+// 这是删除 R2 对象前的安全闸（容量淘汰与人工清理共用）。判据是
+// 「文件确实存在且大小相符」，而不是看 local_state：状态可能因为上次中途崩溃
+// 而停在 pulling，也可能因手工清理磁盘而与事实不符。
 // 只有真正 stat 到文件，才敢删掉 R2 那份唯一的远程副本。
 //
 // 拉回失败返回 false，调用方据此跳过本轮淘汰：那个包会继续占着 R2 空间，
@@ -115,14 +131,14 @@ func bytesOf(candidates []RetentionCandidate) int64 {
 func (s *BuildService) ensureLocalCopy(ctx context.Context, mode contract.SessionMode, row repository.RetentionRow) bool {
 	abs, err := s.paths.SafeResolve(row.RelativePath)
 	if err != nil {
-		log.Printf("淘汰跳过：落盘路径不合法 id=%s rel=%s", row.ID, row.RelativePath)
+		log.Printf("删对象跳过：落盘路径不合法 id=%s rel=%s", row.ID, row.RelativePath)
 		return false
 	}
 	if info, statErr := os.Stat(abs); statErr == nil && info.Size() == row.FileSize {
 		return true // 已有合格副本，可以直接删 R2
 	}
 
-	log.Printf("淘汰前需先留底 id=%s（本机无合格副本，开始拉回）", row.ID)
+	log.Printf("删对象前需先留底 id=%s（本机无合格副本，开始拉回）", row.ID)
 	s.PullLocal(ctx, mode, row.ID)
 
 	// 拉回是否成功要看文件，不看状态：PullLocal 内部已把失败写进 local_state，
@@ -130,6 +146,6 @@ func (s *BuildService) ensureLocalCopy(ctx context.Context, mode contract.Sessio
 	if info, statErr := os.Stat(abs); statErr == nil && info.Size() == row.FileSize {
 		return true
 	}
-	log.Printf("淘汰跳过：留底未完成，保留 R2 对象 id=%s（下一轮重试）", row.ID)
+	log.Printf("删对象跳过：留底未完成，保留 R2 对象 id=%s（下一轮重试）", row.ID)
 	return false
 }

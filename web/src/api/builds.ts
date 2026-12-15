@@ -169,8 +169,18 @@ export function updateBuild(id: string, input: UpdateBuildRequest): Promise<Buil
   return putJSON<Build>(ROUTES.buildById(id), input);
 }
 
-export function deleteBuild(id: string): Promise<void> {
-  return del<void>(ROUTES.buildById(id));
+/**
+ * 删除一个包；deleteLocal 决定强度。
+ *
+ *   - false（默认）：只清理对象存储副本，卡片与本机文件保留，之后可用「同步到 R2」重推；
+ *   - true：彻底删除本机文件与版本记录，下载页与分享链接随之失效。
+ *
+ * 只有 true 才拼 query：缺省语义交给服务端（不传即 false），
+ * 免得前后端各写一遍"默认值是什么"而在将来某次改动里分叉。
+ */
+export function deleteBuild(id: string, deleteLocal = false): Promise<void> {
+  const url = deleteLocal ? `${ROUTES.buildById(id)}?deleteLocal=true` : ROUTES.buildById(id);
+  return del<void>(url);
 }
 
 /**

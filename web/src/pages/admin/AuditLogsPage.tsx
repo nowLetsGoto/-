@@ -35,6 +35,7 @@ const ACTION_LABELS: Record<string, string> = {
   'build.created': '发布包',
   'build.updated': '编辑应用包',
   'build.deleted': '删除应用包',
+  'build.r2_cleared': '清空对象存储副本',
   'user.created': '新建账号',
   'user.updated': '编辑账号',
   'user.deleted': '删除账号',

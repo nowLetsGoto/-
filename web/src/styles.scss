@@ -2285,6 +2285,41 @@ ul {
   margin: 16px 0 20px;
 }
 
+/* 删除确认里的强度选择（默认不勾选 = 只清对象存储）。
+   勾选态换成危险色描边：这是后果升级的信号，需要和正文有视觉区分。 */
+.package-delete-option {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 16px;
+  padding: 12px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-2);
+}
+
+.package-delete-option .ant-checkbox-wrapper {
+  margin-inline-start: 0;
+  color: var(--color-text);
+  font-weight: 500;
+}
+
+.package-delete-option em {
+  padding-left: 24px;
+  color: var(--color-muted);
+  font-size: 12px;
+  font-style: normal;
+}
+
+.package-delete-option-on {
+  border-color: var(--color-danger-border);
+  background: var(--color-danger-bg);
+}
+
+.package-delete-option-on em {
+  color: var(--color-danger);
+}
+
 .package-delete-warning {
   display: flex;
   align-items: center;

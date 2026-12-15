@@ -69,8 +69,8 @@ export function usePackageBuilds({ project, environment, platform }: ListQuery) 
     [reload],
   );
 
-  const remove = useCallback(async (target: { id: string }): Promise<void> => {
-    await deleteBuild(target.id);
+  const remove = useCallback(async (target: { id: string }, deleteLocal = false): Promise<void> => {
+    await deleteBuild(target.id, deleteLocal);
   }, []);
 
   return { ...state, reload, reloadSilently, save, remove };

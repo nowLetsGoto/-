@@ -790,7 +790,10 @@ export interface paths {
         post?: never;
         /**
          * 删除应用包（按真实项目校验 build.delete）
-         * @description 删除包记录及关联分享授权后清理安装文件；下载页与已有分享链接随之失效，其他版本不受影响。
+         * @description 两种强度，由 deleteLocal 决定后果：
+         *     - deleteLocal=false（默认）：只清理对象存储中的副本，包记录、本机文件与分享授权 全部保留，状态变为 evicted；之后可用「同步到 R2」重新上传，下载回落到本机流式。
+         *     - deleteLocal=true：删除包记录及关联分享授权后清理本机文件与对象存储对象； 下载页与已有分享链接随之失效。
+         *     其他版本不受影响。两种模式都要求本机先有等大副本（缺失时先拉回，拉不回则拒绝清理）， 以免出现"对象存储已删、本机也没有"的不可恢复状态。
          */
         delete: operations["deleteBuild"];
         options?: never;
@@ -3710,7 +3713,10 @@ export interface operations {
     };
     deleteBuild: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description 是否同时彻底删除本机文件与版本记录；缺省 false 只清理对象存储副本 */
+                deleteLocal?: boolean;
+            };
             header?: never;
             path: {
                 /** @description 包稳定唯一标识 */
@@ -3729,6 +3735,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiResponse"];
                 };
             };
+            400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];

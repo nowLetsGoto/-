@@ -14,7 +14,7 @@ import type {
   UpdateBuildRequest,
 } from '../../api/builds';
 import { errorMessage } from '../../api/client';
-import { Button, Input, Segmented, TextArea } from '../../components/Controls';
+import { Button, Checkbox, Input, Segmented, TextArea } from '../../components/Controls';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
 import { DetailDrawer } from '../../components/DetailDrawer';
 import { PagePagination } from '../../components/PagePagination';
@@ -63,11 +63,26 @@ function PackageList({ projectKey }: { projectKey: string }): JSX.Element {
   const ascending = params.get('sort') === 'oldest';
   const { page, pageSize, change } = usePageState();
   const builds = usePackageBuilds({ project: projectKey, environment, platform });
-  const { reload: reloadBuilds } = builds;
+  const { reload: reloadBuilds, remove: removePackage } = builds;
   const [editing, setEditing] = useState<Build | null>(null);
   const [notice, setNotice] = useState('');
-  const removal = useDeleteAction<Build & { label: string }>(builds.remove, () => {
-    setNotice('应用包已删除，原下载页与分享链接已失效。');
+  // 删除强度：默认只清对象存储副本（可恢复），勾选后才彻底删除本机文件与版本记录。
+  // 状态放在页面上而不是弹窗内部，因为提交时 remove 需要它；
+  // 每次打开弹窗都重置为未勾选，避免上一个包的勾选被沿用到下一个包。
+  const [deleteLocal, setDeleteLocal] = useState(false);
+  // remove 闭包按当前勾选态传参：useDeleteAction 内部按 remove 引用更新 confirm，
+  // 因此这里必须把 deleteLocal 放进依赖，否则提交时会一直用首次渲染的值。
+  const removeBuild = useCallback(
+    (target: { id: string }) => removePackage(target, deleteLocal),
+    [removePackage, deleteLocal],
+  );
+  // 成功文案按模式区分：两种删除的后果差别很大，说错了会让人以为文件没了（或还在）。
+  const removal = useDeleteAction<Build & { label: string }>(removeBuild, () => {
+    setNotice(
+      deleteLocal
+        ? '应用包已彻底删除，原下载页与分享链接已失效。'
+        : '已清理对象存储中的副本，卡片与本机文件保留，可用「同步到 R2」重新上传。',
+    );
     builds.reload();
   });
   // 同步结果统一走 notice 提示；成功时刷新列表，
@@ -278,7 +293,12 @@ function PackageList({ projectKey }: { projectKey: string }): JSX.Element {
                 latest={build.id === latestID}
                 onEdit={writable ? () => setEditing(build) : undefined}
                 onDelete={
-                  deletable ? () => removal.request({ ...build, label: build.appName }) : undefined
+                  deletable
+                    ? () => {
+                        setDeleteLocal(false);
+                        removal.request({ ...build, label: build.appName });
+                      }
+                    : undefined
                 }
                 onSync={writable ? () => startSync(build.id) : undefined}
                 progress={syncProgress[build.id]}
@@ -310,8 +330,8 @@ function PackageList({ projectKey }: { projectKey: string }): JSX.Element {
       ) : null}
       <ConfirmDialog
         open={removal.target !== null}
-        title="删除此应用包？"
-        confirmText="删除应用包"
+        title={deleteLocal ? '彻底删除此应用包？' : '清理对象存储副本？'}
+        confirmText={deleteLocal ? '彻底删除' : '清理对象存储副本'}
         warningTone
         loading={removal.loading}
         onConfirm={removal.confirm}
@@ -332,10 +352,38 @@ function PackageList({ projectKey }: { projectKey: string }): JSX.Element {
                 </div>
               </div>
             ) : null}
-            <p>删除后，安装包文件和对应下载页将不可用，已分享的链接也将失效。</p>
+            {/* 两种强度写在同一处、随勾选切换，而不是各写一个弹窗：
+                用户需要先看清"默认会发生什么"，再决定是否加码。 */}
+            <p>
+              {deleteLocal
+                ? '将删除本机安装包文件与这条版本记录，下载页与已分享的链接会立即失效。'
+                : '只清空对象存储中的副本（释放存储额度）；卡片与本机安装包保留，下载会回落到本机。'}
+            </p>
+            <div
+              className={
+                deleteLocal
+                  ? 'package-delete-option package-delete-option-on'
+                  : 'package-delete-option'
+              }
+            >
+              <Checkbox
+                checked={deleteLocal}
+                disabled={removal.loading}
+                onChange={() => setDeleteLocal((checked) => !checked)}
+              >
+                同时删除本机安装包与版本记录
+              </Checkbox>
+              <em>
+                {deleteLocal
+                  ? '本机文件与版本记录一并抹除，无法恢复。'
+                  : '不勾选则只清对象存储，之后可用「同步到 R2」重新上传。'}
+              </em>
+            </div>
             <p className="package-delete-warning">
               <Icon name="warning" />
-              此操作无法撤销，其他版本不受影响。
+              {deleteLocal
+                ? '此操作无法撤销，其他版本不受影响。'
+                : '清理完成后可随时重新同步；本机缺副本时会先尝试拉回，拉不回则拒绝清理。'}
             </p>
             {removal.error ? (
               <p className="field-error" role="alert">

@@ -137,9 +137,19 @@ func (s *BuildService) syncToR2(build contract.Build, mode contract.SessionMode)
 
 // syncToR2Async 在后台镜像，不阻塞当前请求。
 //
-// 这里不重复判断「是否已同步」：该判据只应存在一处（syncToR2 内部），
-// 两处各写一遍必然有一天只改一边。多起一个立即返回的 goroutine 代价可忽略。
+// 入口只拦一件事：evicted 的包不许被自动补传（见下）。「是否已同步」的幂等判据
+// 仍只在 syncToR2 内部一处，两处各写一遍必然有一天只改一边；
+// 多起一个立即返回的 goroutine 代价可忽略。
 func (s *BuildService) syncToR2Async(build contract.Build, mode contract.SessionMode) {
+	// 为什么 evicted 必须在这里拦住：本函数由下载（ResolveFile / ResolveSharedFile）
+	// 与上传完成后的兜底自动触发。evicted 是「人工清理」或「配额/超期淘汰」的终态，
+	// 只允许管理员显式点「同步到 R2」恢复（那条路在 build_resync.go 里独立实现，
+	// 不受此处影响）。若放行，用户刚清空对象存储副本、或巡检刚淘汰掉超期包，
+	// 任何一次下载就会把它偷偷推回桶里——重占配额，也让「清理」看起来毫无效果。
+	// 自动补传只服务从未成功上传过的 pending / failed 包，它们缺的是第一次上传。
+	if build.R2State == contract.R2StateEvicted {
+		return
+	}
 	if !s.r2.Enabled(build.TenantID) {
 		return
 	}
