@@ -44,8 +44,9 @@ type RetentionRow struct {
 // 是因为淘汰后 key 故意保留，按 key 判会把已回收的包重新算进候选，
 // 每轮巡检都重复处理同一批对象。
 //
-// 环境与端也要一并取出：配额规则对全部环境生效，平台超期规则则只看非 test 包、
-// 并按端各自取锚点——缺这两个字段，决策函数就只能看容量与时间。
+// 环境与端也要一并取出：配额规则对全部环境都统计额度（但只淘汰 test 非固定包），
+// 平台超期规则则只看非 test 包、并按端各自取锚点——缺这两个字段，
+// 决策函数就只能看容量与时间。
 func (r *BuildRepository) ListRetentionCandidates(ctx context.Context, tenantID string) ([]RetentionRow, error) {
 	query := `SELECT b.id, p.tenant_id, b.r2_key, b.r2_bytes, b.pin_kind, b.environment, b.platform,
        b.created_at, b.last_accessed_at, b.relative_path, b.file_size

@@ -408,20 +408,23 @@ WHERE p.tenant_id = $1 AND b.r2_state = 'synced'
 > 对应实现：`server/internal/service/build_retention.go`、`build_evict.go`、`build_mutation.go`、`build_r2.go`、`repository/build_retention.go`、`handler/build_mutation.go`、`web/src/pages/distribution/PackagesPage.tsx`
 > 本节与上文冲突之处，**一律以本节为准**。
 
-## 1. 淘汰规则：两条规则并行，结果取并集
+## 1. 淘汰规则：B 先执行、A 只在 test 里收尾（串联，不是并集）
+
+> 权限大小：**B（超期规则）> A（配额规则）**。超期的包一律淘汰；不超期的非 test 包 A 不许动，A 要腾空间只能去淘汰 test 包。
 
 巡检节奏与候选集不变：服务启动立即跑一轮 + 每 **2 小时**一轮（`retention_worker.go`），遍历租户 × team/solo 分区；候选集仍是 `r2_state = 'synced' AND r2_bytes > 0` 的包（`pending` / `evicted` 不参与）。
 
-### 1.1 配额规则（原 `PlanRetention`，逻辑未改）
+### 1.1 配额规则（`PlanRetention`：额度统计全部环境，可淘汰的只有 test 包）
 
 - 每租户 **66 个版本** + **9 GiB** 两条约束同时生效；
-- 固定包（`pin_kind` 非空）直接保留、不参与竞争，但占用额度；
-- 其余按「最近被下载（`last_accessed_at`）→ 最近上传（`created_at`）」排序，从队首保留，直到任一约束被打破，**从这一条起剩余全部淘汰**（一次截断，不是逐个比较）；
-- **配额统计全部环境**：test / hotfix / pre / prd 一并计入。
+- 「只占额度、不参与竞争」的包 = **固定包（`pin_kind` 非空）+ 所有非 test 包**：它们直接保留、不参与竞争，但占用额度；
+- **额度统计全部环境**（含固定包、非 test 包）；但**可被配额淘汰的只有 test 非固定包**——非 test 包的去留由 §1.2 的超期规则单独管，配额规则不得越权删掉一个仍在窗口内的正式包；
+- test 非固定包按「最近被下载（`last_accessed_at`）→ 最近上传（`created_at`）」排序，从队首保留，直到任一约束被打破，**从这一条起剩余全部淘汰**（一次截断，不是逐个比较）；
+- 推论：受保护包自己就把额度占满时，A 会把可淘汰的 test 包全部清空；若连一个 test 包都没有，A 不产生任何淘汰——允许持续超额，只能靠 B（等窗口滚动）或人工处理。
 
-### 1.2 非 test 超期规则（新增 `PlanPlatformAgeEviction`）
+### 1.2 非 test 超期规则（`PlanPlatformAgeEviction`，先执行）
 
-- 只处理 `environment != test` 的包；**test 包不参与此规则**（仍受配额规则约束）；
+- 只处理 `environment != test` 的包；**test 包不参与此规则**（它们只受配额规则约束）；
 - 按端（android / ios / harmony）分组，每组取该端**所有非 test 包（含固定包）中最大的 `created_at`** 作为 anchor；
 - `cutoff = anchor.AddDate(0, -4, 0)`（常量 `retentionAgeMonths = 4`）；
 - 非 test 且 `created_at.Before(cutoff)` 的包进入淘汰；**固定包豁免**（但可参与定 anchor）；
@@ -431,7 +434,12 @@ WHERE p.tenant_id = $1 AND b.r2_state = 'synced'
 
 ### 1.3 合并与执行
 
-- `PlanTenantEviction(candidates)` = `PlanRetention(candidates).Evict` ∪ `PlanPlatformAgeEviction(candidates)`，按 ID 去重（同一个包命中两条规则只处理一次）；
+- `PlanTenantEviction(candidates)` 是**串联两步**，不是并行取并集：
+  1. 先按超期规则淘汰非 test 超期包（§1.2），把这些受害者**从候选集里移除**；
+  2. 再对**剩余候选**跑配额规则（§1.1），且只淘汰其中的 test 非固定包；
+  3. 返回 `B 的受害者 ++ A 的受害者`（B 命中在前）。
+- 为什么必须串联：B 删掉的包马上就离开桶，它们释放的字节与个数不该再算进 A 的额度，否则 A 会为「已经不存在的占用」去误杀 test 包；
+- 结果天然不相交，不需要按 ID 去重：B 的受害者必是 `!Pinned && env != test`，A 的受害者必是 `env == test && !Pinned`；
 - 执行路径不变：`ensureLocalCopy` 安全闸（本机须存在且大小吻合，否则 `PullLocal`，仍失败则跳过）→ `DeleteObject` → 批量 `MarkEvicted`（`r2_state='evicted'`、`r2_bytes=0`、`r2_synced_at=NULL`，**`r2_key` 保留**）；
 - 只删 R2 对象：数据库行、本机文件、下载次数、分享授权保留；下载自动回落本机流式，卡片保留并显示「同步到 R2」。
 - 淘汰与人工清理共用 `deleteR2ObjectWithLocalCopy`（安全闸 + 删对象），避免两处语义漂移。
@@ -461,6 +469,7 @@ WHERE p.tenant_id = $1 AND b.r2_state = 'synced'
 
 - 未新增状态值、无数据库迁移，完全复用 `evicted`；
 - 上传前仍无配额预检（见上文「已知缺口」），超额后仍靠巡检收敛；
+- 受保护包（非 test + 固定包）把 66 个 / 9 GiB 占满、且没有 test 包可淘汰时：**允许持续超额**，两条规则都不产生淘汰，只能等超期窗口滚动（B）或人工处理；
 - `AddDate(0, -4, 0)` 遇月末按 Go 日期规范化（如 6-30 → 3-2），与自然月差 1–2 天；
 - 本机缺少副本且拉不回时：自动淘汰跳过本轮、人工清理返回 400 拒绝；
 - solo 分区无公司归属（`TenantID` 恒为空），R2 本就不生效，默认清理会返回 400「未配置对象存储」；

@@ -35,7 +35,7 @@ type UsageGroup struct {
 type StorageUsage struct {
 	TotalBytes   int64 // R2 实际占用
 	BuildCount   int   // 记录总数（含已淘汰、不在 R2 的）
-	R2BuildCount int   // 仍占用 R2 的包数，即参与配额竞争的数量
+	R2BuildCount int   // 仍占用 R2 的包数，即计入配额额度的数量（其中只有 test 非固定包可被配额淘汰）
 	PendingCount int   // 尚未同步到 R2
 	FailedCount  int   // 同步失败，需人工关注
 

@@ -9,11 +9,17 @@
 //	调用方负责把结果落到 R2 与数据库；这样算法可以穷尽单测边界，
 //	而不必为每个用例搭一套存储环境。
 //
-// 两组规则构成最终口径（执行时取并集，见 PlanTenantEviction）：
-//   - 配额规则 PlanRetention：每个租户最多保留 retentionMaxVersions 个版本、
-//     R2 占用不超过 retentionMaxBytes（统计全部环境）；
-//   - 平台超期规则 PlanPlatformAgeEviction：非 test 环境按端各自只留最近
-//     retentionAgeMonths 个月（以该端最新包为锚点）。
+// 两组规则构成最终口径，**不是并行取并集，而是串联**（见 PlanTenantEviction）：
+//   - 平台超期规则 PlanPlatformAgeEviction（B，先执行）：非 test 环境按端各自
+//     只留最近 retentionAgeMonths 个月（以该端最新包为锚点），超期即淘汰；
+//   - 配额规则 PlanRetention（A，后执行）：每个租户最多保留 retentionMaxVersions 个
+//     版本、R2 占用不超过 retentionMaxBytes，额度统计全部环境，
+//     但**只淘汰 test 非固定包**。
+//
+// 为什么 A 不得淘汰非 test 包：非 test（prd / hotfix / pre）是真正对外发布的包，
+// 它们的去留只该由 B 的时间窗口说了算。若让配额越权，管理员刚发的正式包
+// 可能因为有人往 test 传了一堆包而被挤掉——这是把"省钱"错当成了"业务优先级"。
+// 反过来说，这些受保护的包照样真实占着桶，所以仍然计入 66 个 / 9 GiB 的额度。
 //
 // 为什么配额要两条约束并存：只限个数时，300MB 的包会让总量远超预算；
 // 只限容量时，一堆 1MB 的小包会撑爆列表与查询。两者互补。
@@ -45,15 +51,17 @@ const (
 // RetentionCandidate 是参与淘汰决策的最小信息集。
 //
 // 只保留决策真正需要的几件事：身份、占多少、什么时候传的、最后一次被下载的时间，
-// 以及平台超期规则要用的环境与端。其余业务字段（应用名、版本号、项目）
+// 以及两条规则都要用的环境与端。其余业务字段（应用名、版本号、项目）
 // 不影响"该不该淘汰"，带进来只会让算法与业务模型耦合。
 type RetentionCandidate struct {
 	ID        string
 	Bytes     int64 // R2 上实际占用；0 表示不在 R2，不占预算
 	Pinned    bool  // 人工固定：永不淘汰
 	CreatedAt time.Time
-	// Environment / Platform 只被 PlanPlatformAgeEviction 使用：
-	// 它按端给非 test 包各算一条时间窗口；配额规则不区分这两者。
+	// Environment 被两条规则同时使用：PlanPlatformAgeEviction 用它区分
+	// "参与超期淘汰的是非 test"，PlanRetention 用它决定"谁能被配额淘汰"
+	// （只有 test 包可以）。Platform 只被 PlanPlatformAgeEviction 使用：
+	// 它按端给非 test 包各算一条时间窗口。
 	Environment string
 	Platform    string
 	// LastAccessedAt 为 nil 表示从未被下载过。
@@ -71,14 +79,22 @@ type RetentionPlan struct {
 	TotalBytes int64
 }
 
-// PlanRetention 计算一个租户该淘汰哪些包。
+// PlanRetention 计算一个租户里**该由配额规则淘汰哪些包**。
 //
 // 决策顺序（每一步都不可交换）：
-//  1. 固定的包直接进保留集——它们不参与任何容量竞争；
-//  2. 其余按"最该保留的排前面"排序：最近被访问过的优先，其次最近上传的优先。
-//     用访问时间作首要判据，是因为容量紧张时牺牲"没人下载的旧包"
-//     比纯按时间更能保住实际价值；
+//  1. 「只占额度、不参与竞争」的包直接进保留集——固定包，以及**所有非 test 包**；
+//  2. 剩下的（test 且非固定）按"最该保留的排前面"排序：最近被访问过的优先，
+//     其次最近上传的优先。用访问时间作首要判据，是因为容量紧张时牺牲
+//     "没人下载的旧包"比纯按时间更能保住实际价值；
 //  3. 从队首依次保留，直到个数或容量任一约束被撑破；此后剩下的全部淘汰。
+//
+// 为什么非 test 包也进保留集（受保护）：非 test 包的去留由超期规则
+// PlanPlatformAgeEviction 单独管，配额规则若也能删它，就会越过业务优先级——
+// 一个还在 4 个月窗口内的 prd / hotfix 包不该因为桶里 test 包太多而被挤掉。
+// 但"不被 A 淘汰"不等于"不占 A 的额度"：它们真实占着 R2 的桶，
+// 所以照样计入 66 个 / 9 GiB 的统计（和固定包一样"只占额、不竞争"）。
+// 推论：受保护包自己就把额度占满时，A 会把可淘汰的 test 包全部清空；
+// 若一个 test 包都没有，A 就什么都不做——允许持续超额，只能靠 B 或人工处理。
 //
 // 为什么按"保留优先级"排序而非"淘汰优先级"：保留是逐个累加的过程，
 // 排在前面的必须先拿额度。若按淘汰优先级排（最该淘汰的在前），
@@ -86,11 +102,11 @@ type RetentionPlan struct {
 func PlanRetention(candidates []RetentionCandidate) RetentionPlan {
 	plan := RetentionPlan{}
 
-	// 固定包不参与竞争，直接保留。
+	// 固定包与非 test 包不参与竞争，直接保留。
 	var evictable []RetentionCandidate
 	for _, c := range candidates {
 		plan.TotalBytes += c.Bytes
-		if c.Pinned {
+		if c.Pinned || c.Environment != contract.EnvTest {
 			plan.Keep = append(plan.Keep, c)
 			continue
 		}
@@ -114,7 +130,7 @@ func PlanRetention(candidates []RetentionCandidate) RetentionPlan {
 		return a.CreatedAt.After(b.CreatedAt)
 	})
 
-	// 固定包也占额度——它们虽不可淘汰，但空间是实打实的。
+	// 受保护的包（固定 + 非 test）也占额度——它们虽不可淘汰，但空间是实打实的。
 	var keptBytes int64
 	for _, c := range plan.Keep {
 		keptBytes += c.Bytes
@@ -177,28 +193,46 @@ func PlanPlatformAgeEviction(candidates []RetentionCandidate) []RetentionCandida
 	return evicted
 }
 
-// PlanTenantEviction 汇总一个租户本轮该淘汰的全部包。
+// PlanTenantEviction 汇总一个租户本轮该淘汰的全部包（先超期，后配额）。
 //
-// 两条规则并行生效，结果取并集、按 ID 去重（同一个包可能同时命中）：
-//  1. 配额规则 PlanRetention：统计该租户**所有环境**的包，守住 66 个版本与 9 GiB；
-//  2. 平台超期规则 PlanPlatformAgeEviction：非 test 环境按端各自只保留最新包往前 4 个月。
+// 两步串联，而不是并行取并集，因为两条规则的权限大小不同——**B 的权限大于 A**：
+//  1. 先跑平台超期规则 PlanPlatformAgeEviction（B）：非 test 包按端只留最新包
+//     往前 4 个月。这一步的权限最大——只要超期，非 test 包也删。
+//  2. 把 B 的受害者从候选集里移除后，再对剩余候选跑配额规则 PlanRetention（A）：
+//     A 只淘汰 test 非固定包，非 test 包与固定包在 A 里只占额、不竞争。
+//
+// 为什么必须"先 B 后 A"而不是把两者分别算完拼起来：B 淘汰掉的包马上就要离开桶，
+// 它们释放的字节与个数不该再算在 A 的额度里——否则一批已经删掉的超期包
+// 会继续占着 A 的名额，逼 A 去删本来留得下的 test 包（"为已经不存在的占用背锅"）。
+//
+// 为什么结果不再需要按 ID 去重：B 的受害者必带 `!Pinned && env != test`，
+// A 的受害者必带 `env == test && !Pinned`，两个集合天然不相交，直接拼接即可。
 //
 // 两条规则都是纯函数，组合也保持纯函数：调用方（巡检）只拿结果去执行，
-// 不需要知道某一项是配额挤掉的还是超期淘汰的。
+// 不需要知道某一项是配额挤掉的还是超期淘汰的。返回顺序：B 的受害者在前。
 func PlanTenantEviction(candidates []RetentionCandidate) []RetentionCandidate {
-	plan := PlanRetention(candidates)
-	victims := make([]RetentionCandidate, 0, len(plan.Evict))
-	seen := make(map[string]struct{}, len(plan.Evict))
-	for _, c := range plan.Evict {
-		seen[c.ID] = struct{}{}
-		victims = append(victims, c)
+	// 第一步：超期规则（权限更大，先执行）。
+	ageEvict := PlanPlatformAgeEviction(candidates)
+
+	// 第二步：把 B 已经淘汰的包从候选集移除（按 ID，保持原顺序），
+	// 让它们释放的额度自然退出 A 的统计。
+	aged := make(map[string]struct{}, len(ageEvict))
+	for _, c := range ageEvict {
+		aged[c.ID] = struct{}{}
 	}
-	for _, c := range PlanPlatformAgeEviction(candidates) {
-		if _, dup := seen[c.ID]; dup {
+	survivors := make([]RetentionCandidate, 0, len(candidates))
+	for _, c := range candidates {
+		if _, gone := aged[c.ID]; gone {
 			continue
 		}
-		seen[c.ID] = struct{}{}
-		victims = append(victims, c)
+		survivors = append(survivors, c)
 	}
+
+	// 第三步：A 只在剩余候选里淘汰 test 非固定包。
+	quotaEvict := PlanRetention(survivors).Evict
+
+	victims := make([]RetentionCandidate, 0, len(ageEvict)+len(quotaEvict))
+	victims = append(victims, ageEvict...)
+	victims = append(victims, quotaEvict...)
 	return victims
 }
