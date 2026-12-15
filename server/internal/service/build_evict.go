@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"time"
 
 	"dandelion/server/internal/contract"
 	"dandelion/server/internal/repository"
@@ -26,7 +27,8 @@ import (
 // EvictTenant 对单个租户执行一次淘汰，返回实际淘汰的条数。
 //
 // 流程刻意分成"算" "删" "标" 三步，且顺序不可交换：
-//  1. 用纯函数算出该淘汰谁（平台超期在前、配额在后串联判定，可单测、无副作用）；
+//  1. 用纯函数算出该淘汰谁（外层窗口 → 月度两槽 → 配额，三段并列判定，
+//     可单测、无副作用；now 是窗口与自然月的基准）；
 //  2. 逐个删 R2 对象——只有删除成功的才进入第 3 步，
 //     否则标记了却删不掉，会留下"数据库说没有、桶里还在"的幽灵对象；
 //  3. 把删除成功的批量标记为已淘汰。
@@ -62,7 +64,10 @@ func (s *BuildService) EvictTenant(ctx context.Context, mode contract.SessionMod
 		})
 	}
 
-	victims := PlanTenantEviction(candidates)
+	// 决策只依赖这份快照与当前时刻：now 由调度轮次取一次，让外层窗口与月度规则的
+	// "当前自然月"来自同一个瞬间，不会一条规则已跨月、另一条还在上月。
+	now := time.Now()
+	victims := PlanTenantEviction(candidates, now)
 	if len(victims) == 0 {
 		return 0, nil
 	}

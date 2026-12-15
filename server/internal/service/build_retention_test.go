@@ -53,6 +53,21 @@ func assertSameSet(t *testing.T, label string, got, want []string) {
 	}
 }
 
+// assertSameOrder 断言成员与顺序都一致。assertSameSet 只看成员，
+// 用于"顺序不影响正确性"的语义断言；需要锁住输出顺序（B 命中在前、
+// 清单与输入同序）时必须用它。
+func assertSameOrder(t *testing.T, label string, got, want []string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s: 数量不符 got=%v want=%v", label, got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("%s: 第 %d 项应为 %s，got=%v want=%v", label, i, want[i], got, want)
+		}
+	}
+}
+
 // testEnv 把整组候选标成 test 环境。
 //
 // 为什么配额规则的用例必须显式标 test：PlanRetention 里「只占额、不竞争」的
@@ -180,87 +195,152 @@ func TestPlanRetentionZeroBytesDoesNotTriggerByteLimit(t *testing.T) {
 	}
 }
 
-// day 构造一个跨月的日期，供超期规则的用例使用。
-// 超期按"月"算，用 at() 的固定日期铺不开四个月的跨度，因此单独给一个构造器。
+// day 构造一个跨月的日期（UTC 零点），供外层窗口与月度规则的用例使用。
+// 窗口按自然月算，用 at() 的固定日期铺不开几个月的跨度，因此单独给一个构造器。
 func day(year int, month time.Month, date int) time.Time {
 	return time.Date(year, month, date, 0, 0, 0, 0, time.UTC)
 }
 
-// 非 test 包参与超期淘汰：按端各自以最新包为锚点，往前推 retentionAgeMonths 个月。
-func TestPlanPlatformAgeEvictionTrimsByPerPlatformAnchor(t *testing.T) {
-	candidates := []RetentionCandidate{
-		// 锚点：android 最新的非 test 包（2026-11-26 → cutoff 2026-07-26）。
-		{ID: "android-new", Environment: contract.EnvPrd, Platform: contract.PlatformAndroid, CreatedAt: day(2026, 11, 26)},
-		// 窗口外：早于 cutoff，该淘汰。
-		{ID: "android-old", Environment: contract.EnvPrd, Platform: contract.PlatformAndroid, CreatedAt: day(2026, 7, 25)},
-		// 窗口内：晚于 cutoff，保留。
-		{ID: "android-keep", Environment: contract.EnvHotfix, Platform: contract.PlatformAndroid, CreatedAt: day(2026, 7, 27)},
-	}
-	evicted := PlanPlatformAgeEviction(candidates)
-	assertSameSet(t, "超期淘汰", ids(evicted), []string{"android-old"})
+// fixedNow 是组合规则用例的"当前时刻"：与 at() 同一天的正午（UTC）。
+//
+// 为什么要锚在同一个自然月：外层窗口按「当月 + 前两个月」算，月度两槽又只处理
+// 已结束的自然月；用例里的包大多造在 11 月，把 now 也放在 11 月，这些包就都
+// 落在窗口内且属于"当月"，用例验证的仍是「配额」这条边界本身。
+// 外层窗口与月度规则由各自的用例覆盖。
+func fixedNow() time.Time {
+	return at(12)
 }
 
-// 恰好落在 cutoff 当天的包必须保留：判据是严格早于（Before），
-// 边界上多删一个月会让"保留四个月"变成"保留三个月零一天"。
-func TestPlanPlatformAgeEvictionKeepsExactCutoff(t *testing.T) {
+// 外层窗口 = 当前自然月 + 往前 2 个自然月（UTC+8）：窗口内保留，窗外淘汰。
+func TestPlanOuterWindowEvictionCoversThreeNaturalMonths(t *testing.T) {
+	now := fixedNow() // 2026-11-26 → 窗口 = 9 / 10 / 11 三个自然月
 	candidates := []RetentionCandidate{
-		{ID: "anchor", Environment: contract.EnvPrd, Platform: contract.PlatformIOS, CreatedAt: day(2026, 11, 26)},
-		// 恰好等于 2026-11-26 减 4 个月 = 2026-07-26。
-		{ID: "on-cutoff", Environment: contract.EnvPrd, Platform: contract.PlatformIOS, CreatedAt: day(2026, 7, 26)},
-		{ID: "before-cutoff", Environment: contract.EnvPrd, Platform: contract.PlatformIOS, CreatedAt: day(2026, 7, 25)},
+		// 恰好等于 windowStart（2026-09-01 00:00:00 UTC+8）：判据是严格 Before，保留。
+		{ID: "sep-01-midnight", Environment: contract.EnvPrd, Platform: contract.PlatformAndroid,
+			CreatedAt: time.Date(2026, 9, 1, 0, 0, 0, 0, retentionTimezone)},
+		{ID: "sep-01", Environment: contract.EnvPrd, Platform: contract.PlatformAndroid, CreatedAt: day(2026, 9, 1)},
+		{ID: "oct-10", Environment: contract.EnvHotfix, Platform: contract.PlatformAndroid, CreatedAt: day(2026, 10, 10)},
+		{ID: "nov-26", Environment: contract.EnvPrd, Platform: contract.PlatformIOS, CreatedAt: day(2026, 11, 26)},
+		// 窗口外：8 月整月都在窗口之前。
+		{ID: "aug-31", Environment: contract.EnvPrd, Platform: contract.PlatformAndroid, CreatedAt: day(2026, 8, 31)},
+		{ID: "jan", Environment: contract.EnvPrd, Platform: contract.PlatformAndroid, CreatedAt: day(2026, 1, 1)},
 	}
-	evicted := PlanPlatformAgeEviction(candidates)
-	assertSameSet(t, "边界淘汰", ids(evicted), []string{"before-cutoff"})
+	evicted := PlanOuterWindowEviction(candidates, now)
+	assertSameSet(t, "近三个自然月", ids(evicted), []string{"aug-31", "jan"})
 }
 
-// test 环境完全不受超期规则约束：再老也不会被这条规则淘汰（它们只受配额约束）。
-func TestPlanPlatformAgeEvictionIgnoresTestEnvironment(t *testing.T) {
+// 窗口随当前自然月滚动：同一个包这个月还在窗口里，下个月就出窗并淘汰。
+// 这条锁死"停更端的旧包也会随时间被回收"，也是不用各端锚点的原因。
+func TestPlanOuterWindowEvictionWindowRollsWithCurrentMonth(t *testing.T) {
+	pack := RetentionCandidate{
+		ID: "aug-15", Environment: contract.EnvPrd, Platform: contract.PlatformIOS,
+		CreatedAt: day(2026, 8, 15),
+	}
+	oct := time.Date(2026, 10, 10, 12, 0, 0, 0, retentionTimezone) // 窗口 8/9/10
+	nov := time.Date(2026, 11, 10, 12, 0, 0, 0, retentionTimezone) // 窗口 9/10/11
+
+	if evicted := PlanOuterWindowEviction([]RetentionCandidate{pack}, oct); len(evicted) != 0 {
+		t.Fatalf("8 月的包在 10 月应在窗口内（8/9/10），got=%v", ids(evicted))
+	}
+	if evicted := PlanOuterWindowEviction([]RetentionCandidate{pack}, nov); len(evicted) != 1 {
+		t.Fatalf("8 月的包在 11 月应出窗（9/10/11），got=%v", ids(evicted))
+	}
+}
+
+// 跨年不靠"减 3 个月"的直觉：窗口直接由上一年 11 月算起。
+// now=2026-01-10 → 窗口 = 2025-11 / 2025-12 / 2026-01。
+func TestPlanOuterWindowEvictionCrossesYearBoundary(t *testing.T) {
+	now := time.Date(2026, 1, 10, 12, 0, 0, 0, retentionTimezone)
 	candidates := []RetentionCandidate{
-		{ID: "android-new", Environment: contract.EnvPrd, Platform: contract.PlatformAndroid, CreatedAt: day(2026, 11, 26)},
+		{ID: "oct-31", Environment: contract.EnvPrd, Platform: contract.PlatformAndroid,
+			CreatedAt: time.Date(2025, 10, 31, 23, 0, 0, 0, retentionTimezone)},
+		{ID: "nov-01", Environment: contract.EnvPrd, Platform: contract.PlatformAndroid,
+			CreatedAt: time.Date(2025, 11, 1, 0, 0, 0, 0, retentionTimezone)},
+		{ID: "dec-15", Environment: contract.EnvPrd, Platform: contract.PlatformAndroid, CreatedAt: day(2025, 12, 15)},
+		{ID: "jan-10", Environment: contract.EnvPrd, Platform: contract.PlatformAndroid, CreatedAt: day(2026, 1, 10)},
+	}
+	evicted := PlanOuterWindowEviction(candidates, now)
+	assertSameSet(t, "跨年窗口", ids(evicted), []string{"oct-31"})
+}
+
+// 窗口在月初第一秒整体前滚一格：10-31 23:59:59 的窗口是 8/9/10，
+// 11-01 00:00:00 就变成 9/10/11——8 月的包恰在这一秒出窗，9 月 1 日零点那个仍留着。
+func TestPlanOuterWindowEvictionRollsAtMonthFirstSecond(t *testing.T) {
+	pack := func(id string, createdAt time.Time) RetentionCandidate {
+		return RetentionCandidate{ID: id, Bytes: 1, Environment: contract.EnvPrd,
+			Platform: contract.PlatformAndroid, CreatedAt: createdAt}
+	}
+	candidates := []RetentionCandidate{
+		pack("jul-31", time.Date(2026, time.July, 31, 23, 0, 0, 0, retentionTimezone)),
+		pack("aug-15", time.Date(2026, time.August, 15, 12, 0, 0, 0, retentionTimezone)),
+		pack("sep-01", time.Date(2026, time.September, 1, 0, 0, 0, 0, retentionTimezone)),
+	}
+	lastSecondOfOct := time.Date(2026, time.October, 31, 23, 59, 59, 0, retentionTimezone)
+	firstSecondOfNov := time.Date(2026, time.November, 1, 0, 0, 0, 0, retentionTimezone)
+
+	assertSameSet(t, "10 月：窗口 8/9/10", ids(PlanOuterWindowEviction(candidates, lastSecondOfOct)),
+		[]string{"jul-31"})
+	assertSameSet(t, "11 月：窗口 9/10/11", ids(PlanOuterWindowEviction(candidates, firstSecondOfNov)),
+		[]string{"jul-31", "aug-15"})
+}
+
+// 窗口与平台无关：所有端共用同一条 cutoff，停更端不会因此被豁免。
+func TestPlanOuterWindowEvictionIgnoresPlatform(t *testing.T) {
+	candidates := []RetentionCandidate{
+		{ID: "android-old", Environment: contract.EnvPrd, Platform: contract.PlatformAndroid, CreatedAt: day(2026, 6, 1)},
+		{ID: "ios-old", Environment: contract.EnvPrd, Platform: contract.PlatformIOS, CreatedAt: day(2026, 6, 1)},
+		{ID: "harmony-old", Environment: contract.EnvPrd, Platform: contract.PlatformHarmony, CreatedAt: day(2026, 6, 1)},
+		// 同端的新包也在窗口内：它不抬高任何人的 cutoff（窗口由 now 决定）。
+		{ID: "harmony-new", Environment: contract.EnvPrd, Platform: contract.PlatformHarmony, CreatedAt: day(2026, 11, 1)},
+	}
+	evicted := PlanOuterWindowEviction(candidates, fixedNow())
+	assertSameSet(t, "全平台同一窗口", ids(evicted), []string{"android-old", "ios-old", "harmony-old"})
+}
+
+// test 环境完全不受外层窗口约束：再老也不会被这条规则淘汰（它们只受配额约束）。
+func TestPlanOuterWindowEvictionIgnoresTestEnvironment(t *testing.T) {
+	candidates := []RetentionCandidate{
+		{ID: "prd-new", Environment: contract.EnvPrd, Platform: contract.PlatformAndroid, CreatedAt: day(2026, 11, 26)},
 		{ID: "test-ancient", Environment: contract.EnvTest, Platform: contract.PlatformAndroid, CreatedAt: day(2019, 1, 1)},
-		// 只有 test 包的端：连锚点都不存在，更不该有动作。
+		// 整个端只有 test 包：同样不该有动作。
 		{ID: "test-only-end", Environment: contract.EnvTest, Platform: contract.PlatformHarmony, CreatedAt: day(2018, 1, 1)},
 	}
-	if evicted := PlanPlatformAgeEviction(candidates); len(evicted) != 0 {
-		t.Fatalf("test 包不应参与超期淘汰，got=%v", ids(evicted))
+	if evicted := PlanOuterWindowEviction(candidates, fixedNow()); len(evicted) != 0 {
+		t.Fatalf("test 包不应参与外层窗口淘汰，got=%v", ids(evicted))
 	}
 }
 
-// 固定包豁免超期淘汰，但仍参与定锚点——锚点描述时间线，不表达"该留谁"。
-func TestPlanPlatformAgeEvictionSkipsPinnedButUsesItAsAnchor(t *testing.T) {
+// 固定包豁免外层窗口：固定是人工判断"这个不能删"，算法无权覆盖。
+func TestPlanOuterWindowEvictionSkipsPinned(t *testing.T) {
 	candidates := []RetentionCandidate{
-		// 最新包是固定包：它自己不淘汰，但把 cutoff 顶到 2026-07-26。
-		{ID: "pinned-new", Environment: contract.EnvPrd, Platform: contract.PlatformAndroid,
-			Pinned: true, CreatedAt: day(2026, 11, 26)},
-		// 固定且超期：豁免。
-		{ID: "pinned-old", Environment: contract.EnvPrd, Platform: contract.PlatformAndroid,
+		{ID: "pinned-ancient", Environment: contract.EnvPrd, Platform: contract.PlatformAndroid,
 			Pinned: true, CreatedAt: day(2020, 1, 1)},
-		// 非固定且超期：淘汰。
 		{ID: "free-old", Environment: contract.EnvPrd, Platform: contract.PlatformAndroid,
 			CreatedAt: day(2026, 3, 1)},
 	}
-	evicted := PlanPlatformAgeEviction(candidates)
+	evicted := PlanOuterWindowEviction(candidates, fixedNow())
 	assertSameSet(t, "固定包豁免", ids(evicted), []string{"free-old"})
 }
 
-// 各端的锚点互不影响：同一个包在 android 可能已超期，在 iOS 还在窗口内。
-func TestPlanPlatformAgeEvictionAnchorsAreIndependent(t *testing.T) {
+// 非 test 的三个环境（hotfix / pre / prd）都在外层窗口覆盖范围内：
+// 判据是"非 test"，不是"仅 prd"。只覆盖 prd 会让 hotfix / pre 的陈旧包永远占着额度。
+func TestPlanOuterWindowEvictionCoversAllNonTestEnvironments(t *testing.T) {
+	const plat = contract.PlatformHarmony
 	candidates := []RetentionCandidate{
-		// android 一直在发版，锚点被推到 2026-11-26（cutoff 2026-07-26）。
-		{ID: "android-new", Environment: contract.EnvPrd, Platform: contract.PlatformAndroid, CreatedAt: day(2026, 11, 26)},
-		{ID: "android-mid", Environment: contract.EnvPrd, Platform: contract.PlatformAndroid, CreatedAt: day(2026, 5, 1)},
-		// iOS 停更在 2026-06-01（cutoff 2026-02-01），窗口整体更靠前。
-		{ID: "ios-new", Environment: contract.EnvPrd, Platform: contract.PlatformIOS, CreatedAt: day(2026, 6, 1)},
-		{ID: "ios-mid", Environment: contract.EnvPrd, Platform: contract.PlatformIOS, CreatedAt: day(2026, 5, 1)},
+		{ID: "hotfix-old", Environment: contract.EnvHotfix, Platform: plat, CreatedAt: day(2026, 7, 1)},
+		{ID: "pre-old", Environment: contract.EnvPre, Platform: plat, CreatedAt: day(2026, 7, 1)},
+		{ID: "prd-old", Environment: contract.EnvPrd, Platform: plat, CreatedAt: day(2026, 7, 1)},
+		// 恰好是 windowStart（2026-09-01 00:00:00 UTC+8）→ 保留。
+		{ID: "pre-on-window-start", Environment: contract.EnvPre, Platform: plat,
+			CreatedAt: time.Date(2026, 9, 1, 0, 0, 0, 0, retentionTimezone)},
 	}
-	evicted := PlanPlatformAgeEviction(candidates)
-	// android-mid 超出 android 的窗口，ios-mid 却仍在 iOS 的窗口内。
-	assertSameSet(t, "按端独立", ids(evicted), []string{"android-mid"})
+	evicted := PlanOuterWindowEviction(candidates, fixedNow())
+	assertSameSet(t, "非 test 全环境", ids(evicted), []string{"hotfix-old", "pre-old", "prd-old"})
 }
 
 // 空输入不 panic，也不产生任何决策。
-func TestPlanPlatformAgeEvictionEmptyInput(t *testing.T) {
-	if evicted := PlanPlatformAgeEviction(nil); len(evicted) != 0 {
+func TestPlanOuterWindowEvictionEmptyInput(t *testing.T) {
+	if evicted := PlanOuterWindowEviction(nil, fixedNow()); len(evicted) != 0 {
 		t.Fatalf("空输入不应有淘汰项，got=%v", ids(evicted))
 	}
 }
@@ -336,7 +416,7 @@ func keptIDs(plan RetentionPlan) map[string]bool {
 	return kept
 }
 
-// 非 test 包即使落在 4 个月窗口内、甚至在配额排序里排到最末，也不会被配额规则淘汰：
+// 非 test 包即使落在 3 个月窗口内、甚至在配额排序里排到最末，也不会被配额规则淘汰：
 // 窗口内非 test 包的去留只由超期规则管，配额规则不得越权。
 func TestPlanRetentionProtectsNonTestInsideWindow(t *testing.T) {
 	// 66 个 test + 2 个窗口内非 test = 68 个，超 66 上限。
@@ -431,7 +511,7 @@ func TestPlanTenantEvictionMergesBothRules(t *testing.T) {
 		Platform: contract.PlatformAndroid, CreatedAt: day(2024, 1, 1), LastAccessedAt: atPtr(23),
 	})
 
-	victims := PlanTenantEviction(candidates)
+	victims := PlanTenantEviction(candidates, fixedNow())
 	assertSameSet(t, "两条规则的受害者", ids(victims), []string{"quota-victim", "age-victim"})
 	// 超期规则（B）先执行，结果里排在前面。
 	if len(victims) == 0 || victims[0].ID != "age-victim" {
@@ -439,40 +519,171 @@ func TestPlanTenantEvictionMergesBothRules(t *testing.T) {
 	}
 }
 
-// B 的权限大于 A：超期非 test 包先被 B 淘汰，它释放的字节与名额随之外退出 A 的统计，
-// 于是剩余 test 包不会因为"一批马上要消失的占用"而被配额误杀。
-func TestPlanTenantEvictionAgeRunsBeforeQuota(t *testing.T) {
-	// 65 个受保护非 test + 1 个超期老非 test + 1 个 test = 67 个。
-	candidates := recentForQuota(retentionMaxVersions - 1)
-	candidates = append(candidates, RetentionCandidate{
-		ID: "age-old", Bytes: 1, Environment: contract.EnvPrd,
-		Platform: contract.PlatformAndroid, CreatedAt: day(2024, 1, 1), LastAccessedAt: atPtr(23),
-	})
-	candidates = append(candidates, RetentionCandidate{
-		ID: "test-keep", Bytes: 1, Environment: contract.EnvTest,
-		Platform: contract.PlatformAndroid, CreatedAt: at(1), LastAccessedAt: nil,
-	})
+// A 的额度口径是「当前桶内全部候选」：本轮将被外层窗口淘汰的包仍算在 66 个名额里，
+// 所以它们不会给 test 腾出位置。
+//
+// 构造：7 个窗口内非 test + 3 个窗外非 test（B1 受害者）+ 60 个 test = 70 个。
+// 全量口径下受保护 10 个 → test 只能留 56 → 淘汰 4 个 test（q00..q03）。
+// 旧口径（先移除 B 受害者再算配额）只剩 7 个受保护 → 只会淘汰 1 个 test。
+func TestPlanTenantEvictionQuotaCountsOuterWindowVictims(t *testing.T) {
+	candidates := recentForQuota(7)
+	for i := 1; i <= 3; i++ {
+		candidates = append(candidates, RetentionCandidate{
+			ID: fmt.Sprintf("expired-%d", i), Bytes: 1, Environment: contract.EnvPrd,
+			Platform: contract.PlatformAndroid, CreatedAt: day(2026, 6, i), LastAccessedAt: atPtr(23),
+		})
+	}
+	candidates = append(candidates, testForQuota(60)...)
 
-	// 前提校验：若没有 B（直接拿全量去跑配额），这 1 个 test 会被淘汰。
-	// 66 个非 test 已占满名额，67 = 66 + 1 → 必须挤掉 test。
-	if evict := PlanRetention(candidates).Evict; len(evict) != 1 || evict[0].ID != "test-keep" {
-		t.Fatalf("前提不成立：无 B 时 test 应被配额淘汰，got=%v", ids(evict))
+	// 前提校验（旧口径对照）：先扣掉 B 的受害者再算配额，只会淘汰 1 个 test。
+	expired := PlanOuterWindowEviction(candidates, fixedNow())
+	if len(expired) != 3 {
+		t.Fatalf("前提不成立：应有 3 个包出窗，got=%v", ids(expired))
+	}
+	if evict := PlanRetention(excludeByID(candidates, expired)).Evict; len(evict) != 1 {
+		t.Fatalf("前提不成立：旧口径只会淘汰 1 个 test，got=%v", ids(evict))
 	}
 
-	// 实际：B 先删掉 age-old，剩下恰好 66 个（65 非 test + 1 test）→ A 无事可做。
-	victims := PlanTenantEviction(candidates)
-	if len(victims) != 1 || victims[0].ID != "age-old" {
-		t.Fatalf("只应淘汰超期包，test 不该被牵连，got=%v", ids(victims))
+	// 现状：B 的受害者照样占名额 → 4 个 test 被淘汰，三段结果里 B 在前。
+	victims := PlanTenantEviction(candidates, fixedNow())
+	assertSameSet(t, "B 受害者仍占 A 额度", ids(victims), []string{
+		"expired-1", "expired-2", "expired-3", "q00", "q01", "q02", "q03",
+	})
+	if len(victims) != 7 || victims[0].ID != "expired-1" {
+		t.Fatalf("出窗的包应排在最前，got=%v", ids(victims))
+	}
+}
+
+// 同理：月度两槽（B2）清掉的包也仍占着 A 的额度。
+//
+// 构造：7 个当月非 test + 9 月 3 个非 test（月度规则只留 9-15、9-29 → 掉 9-03）+ 60 个 test = 70 个。
+// 全量口径下受保护 10 个 → test 留 56 → 淘汰 4 个 test；
+// 旧口径（先移除月度受害者）只剩 9 个受保护 → 只会淘汰 3 个 test。
+func TestPlanTenantEvictionQuotaCountsMonthSlotVictims(t *testing.T) {
+	candidates := recentForQuota(7)
+	for _, d := range []struct {
+		id  string
+		day int
+	}{{"sept-03", 3}, {"sept-15", 15}, {"sept-29", 29}} {
+		candidates = append(candidates, RetentionCandidate{
+			ID: d.id, Bytes: 1, Environment: contract.EnvPrd, Platform: contract.PlatformAndroid,
+			CreatedAt:      time.Date(2026, 9, d.day, 12, 0, 0, 0, retentionTimezone),
+			LastAccessedAt: atPtr(23), // 访问记录较新：在配额排序里排得进前 66
+		})
+	}
+	candidates = append(candidates, testForQuota(60)...)
+
+	// 前提校验：9 月的三个包都在外层窗口内（窗口 = 9/10/11），B1 不碰它们；
+	// 月度规则（B2）掉一个，旧口径下 test 只会被淘汰 3 个。
+	now := fixedNow()
+	if evict := PlanOuterWindowEviction(candidates, now); len(evict) != 0 {
+		t.Fatalf("前提不成立：9 月包在窗口内，不该被 B1 命中，got=%v", ids(evict))
+	}
+	overSlots := PlanMonthlySlotEviction(candidates, now)
+	if len(overSlots) != 1 || overSlots[0].ID != "sept-03" {
+		t.Fatalf("前提不成立：月度两槽应掉 sept-03，got=%v", ids(overSlots))
+	}
+	if evict := PlanRetention(excludeByID(candidates, overSlots)).Evict; len(evict) != 3 {
+		t.Fatalf("前提不成立：旧口径只会淘汰 3 个 test，got=%v", ids(evict))
+	}
+
+	// 现状：B2 的受害者照样占名额 → 4 个 test 被淘汰，月度受害者排在配额受害者之前。
+	victims := PlanTenantEviction(candidates, now)
+	assertSameSet(t, "B2 受害者仍占 A 额度", ids(victims), []string{
+		"sept-03", "q00", "q01", "q02", "q03",
+	})
+	if len(victims) != 5 || victims[0].ID != "sept-03" {
+		t.Fatalf("月度受害者应排在配额受害者之前，got=%v", ids(victims))
+	}
+}
+
+// 窗外整月的包只由 B1 报一次：B1 的受害者必须先退出候选再交给月度两槽，
+// 否则一个整月都在窗外的组会同时产出 B1 与 B2 两份名单——同一个 ID 在结果里出现两次，
+// 也破坏"三段不相交、可直接拼接"的前提。
+func TestPlanTenantEvictionExpiredMonthNotReportedTwice(t *testing.T) {
+	// now = 2026-11-20 → 窗口 = 9 / 10 / 11 三个自然月，7 月整月都在窗外。
+	// 7 月这 4 个包若被月度规则看到，会再选出月中(7-15)、月末(7-31) 并额外报 2 个。
+	candidates := []RetentionCandidate{
+		slotPack("jul-03", contract.PlatformAndroid, time.July, 3, 12),
+		slotPack("jul-15", contract.PlatformAndroid, time.July, 15, 12),
+		slotPack("jul-20", contract.PlatformAndroid, time.July, 20, 12),
+		slotPack("jul-31", contract.PlatformAndroid, time.July, 31, 12),
+	}
+	now := time.Date(2026, time.November, 20, 12, 0, 0, 0, retentionTimezone)
+
+	// 前提校验：4 个都在窗外，B1 一次全命中。
+	assertSameSet(t, "前提", ids(PlanOuterWindowEviction(candidates, now)),
+		[]string{"jul-03", "jul-15", "jul-20", "jul-31"})
+
+	victims := PlanTenantEviction(candidates, now)
+	// assertSameSet 同时锁住长度与成员：任一 ID 出现两次都会因长度不符而报红。
+	assertSameSet(t, "窗外包不重复报出", ids(victims),
+		[]string{"jul-03", "jul-15", "jul-20", "jul-31"})
+	assertSameOrder(t, "保持输入顺序", ids(victims),
+		[]string{"jul-03", "jul-15", "jul-20", "jul-31"})
+}
+
+// 未来月的包在组合规则下也必须一个不淘汰：外层窗口不删（它们在 windowStart 之后），
+// 月度两槽跳过（那两个目标还没到），配额只淘汰 test。三条规则都不该碰它们。
+// 没有这条时，"B2 的未来月豁免"只在单条规则层面被锁，组合里退化也无人发现。
+func TestPlanTenantEvictionKeepsFutureMonthPacks(t *testing.T) {
+	now := time.Date(2026, time.November, 20, 12, 0, 0, 0, retentionTimezone)
+	// 12 月 4 个包：若月度规则不跳未来月，这里会被抽掉 2 个。
+	future := []RetentionCandidate{
+		slotPack("dec-03", contract.PlatformAndroid, time.December, 3, 12),
+		slotPack("dec-15", contract.PlatformAndroid, time.December, 15, 12),
+		slotPack("dec-28", contract.PlatformAndroid, time.December, 28, 12),
+		slotPack("dec-30", contract.PlatformAndroid, time.December, 30, 12),
+	}
+	// 前提：外层窗口不命中未来月（windowStart = 2026-09-01，未来月都在它之后）。
+	if evict := PlanOuterWindowEviction(future, now); len(evict) != 0 {
+		t.Fatalf("前提不成立：外层窗口不该命中未来月，got=%v", ids(evict))
+	}
+	if victims := PlanTenantEviction(future, now); len(victims) != 0 {
+		t.Fatalf("未来月的包不该被任何规则淘汰，got=%v", ids(victims))
+	}
+}
+
+// excludeByID 在"没有受害者"时原样返回入参（省一次全量拷贝），于是 B1 之后的
+// 候选仍是调用方那份切片本身。这条用例锁住"规则只读候选"：任何一条规则将来若改成
+// 就地排序或就地删除，调用方的候选快照就会被悄悄改掉。
+func TestPlanTenantEvictionDoesNotMutateInput(t *testing.T) {
+	// 用 10 月的包：now = 2026-11-20 时它们都在窗口内（B1 无命中，走"别名"那条路径），
+	// 而 10 月已经走完，月度两槽会命中。
+	candidates := []RetentionCandidate{
+		slotPack("oct-03", contract.PlatformAndroid, time.October, 3, 12),
+		slotPack("oct-15", contract.PlatformAndroid, time.October, 15, 12),
+		slotPack("oct-20", contract.PlatformAndroid, time.October, 20, 12),
+		slotPack("oct-31", contract.PlatformAndroid, time.October, 31, 12),
+	}
+	now := time.Date(2026, time.November, 20, 12, 0, 0, 0, retentionTimezone)
+	if evict := PlanOuterWindowEviction(candidates, now); len(evict) != 0 {
+		t.Fatalf("前提不成立：外层窗口不该命中，got=%v", ids(evict))
+	}
+	before := ids(candidates)
+
+	victims := PlanTenantEviction(candidates, now)
+	if len(victims) == 0 {
+		t.Fatalf("前提不成立：月度两槽应命中")
+	}
+	after := ids(candidates)
+	if len(before) != len(after) {
+		t.Fatalf("入参长度被改：before=%v after=%v", before, after)
+	}
+	for i := range before {
+		if before[i] != after[i] {
+			t.Fatalf("入参顺序被改：before=%v after=%v", before, after)
+		}
 	}
 }
 
 // 受保护包把额度占满时，A 会把所有可淘汰的 test 包清空（这是配额的下限，不是越权）。
 func TestPlanTenantEvictionProtectedFillQuotaEvictsAllTest(t *testing.T) {
-	// 66 个非 test 已占满名额，且都在 4 个月窗口内（B 不动它们）；再来 3 个 test 包。
+	// 66 个非 test 已占满名额，且都在 3 个月窗口内（B 不动它们）；再来 3 个 test 包。
 	candidates := append(recentForQuota(retentionMaxVersions), testForQuota(3)...)
 
 	// 3 个 test 一个都留不下，全部由 A 淘汰。
-	victims := PlanTenantEviction(candidates)
+	victims := PlanTenantEviction(candidates, fixedNow())
 	assertSameSet(t, "受保护包占满时 test 全淘汰", ids(victims), []string{"q00", "q01", "q02"})
 	assertEvictedEnv(t, "配额淘汰", victims, true)
 }
@@ -482,7 +693,7 @@ func TestPlanTenantEvictionProtectedFillQuotaEvictsAllTest(t *testing.T) {
 func TestPlanTenantEvictionProtectedOverQuotaWithoutTestEvictsNothing(t *testing.T) {
 	// 70 个非 test 全在窗口内：B 无命中；没有 test 包：A 无对象可淘汰。
 	candidates := recentForQuota(retentionMaxVersions + 4)
-	if victims := PlanTenantEviction(candidates); len(victims) != 0 {
+	if victims := PlanTenantEviction(candidates, fixedNow()); len(victims) != 0 {
 		t.Fatalf("没有可淘汰的 test 包时不该有任何淘汰，got=%v", ids(victims))
 	}
 }
@@ -501,55 +712,23 @@ func TestPlanTenantEvictionRulesDoNotOverlap(t *testing.T) {
 	)
 
 	// 各自的边界：B 的结果里没有 test 包，A 的结果里没有非 test 包。
-	assertEvictedEnv(t, "超期淘汰", PlanPlatformAgeEviction(candidates), false)
+	assertEvictedEnv(t, "外层窗口淘汰", PlanOuterWindowEviction(candidates, fixedNow()), false)
 	assertEvictedEnv(t, "配额淘汰", PlanRetention(candidates).Evict, true)
 
 	// assertSameSet 同时锁死长度与成员，因此"同一包出现两次"会让另一成员缺失而立刻报红。
-	victims := PlanTenantEviction(candidates)
+	victims := PlanTenantEviction(candidates, fixedNow())
 	assertSameSet(t, "各淘汰一个、无重复", ids(victims), []string{"age-old", "test-old"})
 }
 
 // 没有任何候选时组合函数也不该 panic。
 func TestPlanTenantEvictionEmptyInput(t *testing.T) {
-	if victims := PlanTenantEviction(nil); len(victims) != 0 {
+	if victims := PlanTenantEviction(nil, fixedNow()); len(victims) != 0 {
 		t.Fatalf("空输入不应有淘汰项，got=%v", ids(victims))
 	}
 }
 
-// 非 test 的三个环境（hotfix / pre / prd）都在超期规则覆盖范围内：
-// 判据是"非 test"，不是"仅 prd"。只覆盖 prd 会让 hotfix / pre 的陈旧包永远占着额度。
-func TestPlanPlatformAgeEvictionCoversAllNonTestEnvironments(t *testing.T) {
-	const plat = contract.PlatformHarmony
-	candidates := []RetentionCandidate{
-		// 锚点 2026-11-26 → cutoff 2026-07-26。
-		{ID: "anchor", Environment: contract.EnvPrd, Platform: plat, CreatedAt: day(2026, 11, 26)},
-		{ID: "hotfix-old", Environment: contract.EnvHotfix, Platform: plat, CreatedAt: day(2026, 7, 1)},
-		{ID: "pre-old", Environment: contract.EnvPre, Platform: plat, CreatedAt: day(2026, 7, 1)},
-		{ID: "prd-old", Environment: contract.EnvPrd, Platform: plat, CreatedAt: day(2026, 7, 1)},
-		{ID: "pre-on-cutoff", Environment: contract.EnvPre, Platform: plat, CreatedAt: day(2026, 7, 26)},
-	}
-	evicted := PlanPlatformAgeEviction(candidates)
-	assertSameSet(t, "非 test 全环境", ids(evicted), []string{"hotfix-old", "pre-old", "prd-old"})
-}
-
-// 更新的 test 包不能抬高锚点：锚点只由非 test 包决定。
-// 若把 test 包算进锚点，发一个 test 包就会把整端窗口推后，把仍在保留期内的正式包误删。
-func TestPlanPlatformAgeEvictionNewerTestPackageDoesNotMoveAnchor(t *testing.T) {
-	const plat = contract.PlatformIOS
-	candidates := []RetentionCandidate{
-		// 唯一非 test 锚点 2026-06-01 → cutoff 2026-02-01，窗口内应全部保留。
-		{ID: "prd-anchor", Environment: contract.EnvPrd, Platform: plat, CreatedAt: day(2026, 6, 1)},
-		{ID: "prd-keep", Environment: contract.EnvPrd, Platform: plat, CreatedAt: day(2026, 3, 1)},
-		// 若误用这个 test 包定锚（2026-12-01 → cutoff 2026-08-01），上面两个都会被误删。
-		{ID: "test-newer", Environment: contract.EnvTest, Platform: plat, CreatedAt: day(2026, 12, 1)},
-	}
-	if evicted := PlanPlatformAgeEviction(candidates); len(evicted) != 0 {
-		t.Fatalf("test 包不该参与定锚，got=%v", ids(evicted))
-	}
-}
-
-// 固定包在组合规则下同样绝对安全：配额规则与超期规则都必须豁免它，
-// 即使它是某端唯一候选（同时也是唯一锚点），也不该出现在淘汰名单里。
+// 固定包在组合规则下同样绝对安全：配额规则、外层窗口、月度两槽都必须豁免它，
+// 哪怕它是唯一候选（既在窗外、又没有同月同伴），也不该出现在淘汰名单里。
 func TestPlanTenantEvictionKeepsPinnedAcrossBothRules(t *testing.T) {
 	candidates := []RetentionCandidate{
 		{ID: "pinned-new", Environment: contract.EnvPrd, Platform: contract.PlatformIOS,
@@ -557,7 +736,7 @@ func TestPlanTenantEvictionKeepsPinnedAcrossBothRules(t *testing.T) {
 		{ID: "pinned-ancient", Environment: contract.EnvPrd, Platform: contract.PlatformIOS,
 			Pinned: true, CreatedAt: day(2019, 1, 1)},
 	}
-	if victims := PlanTenantEviction(candidates); len(victims) != 0 {
+	if victims := PlanTenantEviction(candidates, fixedNow()); len(victims) != 0 {
 		t.Fatalf("固定包不该被任何规则淘汰，got=%v", ids(victims))
 	}
 }

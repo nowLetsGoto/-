@@ -1,25 +1,31 @@
 // build_retention.go · 版本淘汰的决策内核。
 //
 // 职责：在给定的一组候选包中，算出"该淘汰哪些"。
-// 输入：一个租户的全部包（含大小的快照）。
-// 输出：待淘汰的包列表，按淘汰优先级排序。
+// 输入：一个租户的全部包（含大小的快照）与当前时刻。
+// 输出：待淘汰的包列表（外层窗口 → 月度两槽 → 配额，同组内保持输入顺序）。
 //
 // 边界：纯函数——不读数据库、不发网络、不删任何东西。
 //
 //	调用方负责把结果落到 R2 与数据库；这样算法可以穷尽单测边界，
 //	而不必为每个用例搭一套存储环境。
 //
-// 两组规则构成最终口径，**不是并行取并集，而是串联**（见 PlanTenantEviction）：
-//   - 平台超期规则 PlanPlatformAgeEviction（B，先执行）：非 test 环境按端各自
-//     只留最近 retentionAgeMonths 个月（以该端最新包为锚点），超期即淘汰；
-//   - 配额规则 PlanRetention（A，后执行）：每个租户最多保留 retentionMaxVersions 个
-//     版本、R2 占用不超过 retentionMaxBytes，额度统计全部环境，
-//     但**只淘汰 test 非固定包**。
+// 三组规则构成最终口径（见 PlanTenantEviction）：
+//   - 外层窗口 PlanOuterWindowEviction（B1）：非 test 环境超出「当前自然月 + 往前 2 个
+//     自然月」即淘汰——窗口按当前日期所在月滚动，UTC+8，全平台同一条 cutoff；
+//   - 月度两槽规则 PlanMonthlySlotEviction（B2，实现见 build_retention_month_slots.go）：
+//     每个「平台 × 已结束自然月」只留月中、月末两个代表包，多出来的淘汰；
+//   - 配额规则 PlanRetention（A）：每个租户最多保留 retentionMaxVersions 个版本、
+//     R2 占用不超过 retentionMaxBytes，额度统计**当前桶内全部候选**（所有环境、
+//     全部体积），但**只淘汰 test 非固定包**。
 //
 // 为什么 A 不得淘汰非 test 包：非 test（prd / hotfix / pre）是真正对外发布的包，
-// 它们的去留只该由 B 的时间窗口说了算。若让配额越权，管理员刚发的正式包
+// 它们的去留只该由 B 的时间与槽位规则说了算。若让配额越权，管理员刚发的正式包
 // 可能因为有人往 test 传了一堆包而被挤掉——这是把"省钱"错当成了"业务优先级"。
 // 反过来说，这些受保护的包照样真实占着桶，所以仍然计入 66 个 / 9 GiB 的额度。
+//
+// 为什么 A 的额度必须把 B 本轮将要淘汰的包也算进去：配额回答的是"这个桶现在有多满"，
+// 而那些包此刻确实还在桶里占着地方。让 A 去猜"B 删完之后剩多大"，等于让两条规则
+// 互相引用对方的结论；各自在同一份快照上独立判定、结果取并集，规约简单且可预测。
 //
 // 为什么配额要两条约束并存：只限个数时，300MB 的包会让总量远超预算；
 // 只限容量时，一堆 1MB 的小包会撑爆列表与查询。两者互补。
@@ -42,10 +48,12 @@ const (
 	// 统计与实际之间总有抖动（并发上传、统计延迟），贴边会直接超额。
 	retentionMaxBytes int64 = 9 * 1024 * 1024 * 1024
 
-	// retentionAgeMonths 是非 test 环境在 R2 的保留月数。
-	// 不是从「现在」算，而是每个端各自以最新一个非 test 包为锚点往前推——
-	// 详见 PlanPlatformAgeEviction。
-	retentionAgeMonths = 4
+	// retentionAgeMonths 是外层窗口包含的自然月个数：3（当月 + 往前 2 个月）。
+	// 不是"从现在往回数 90 天"，而是按自然月算——详见 PlanOuterWindowEviction。
+	// 为什么是 3 而不是更长：月度两槽规则（build_retention_month_slots.go）已经
+	// 保证了最近每个自然月都留有代表包，外层窗口只需兜住"最多三个月"这条硬边界；
+	// 再放宽只是白占 R2 额度。
+	retentionAgeMonths = 3
 )
 
 // RetentionCandidate 是参与淘汰决策的最小信息集。
@@ -58,10 +66,10 @@ type RetentionCandidate struct {
 	Bytes     int64 // R2 上实际占用；0 表示不在 R2，不占预算
 	Pinned    bool  // 人工固定：永不淘汰
 	CreatedAt time.Time
-	// Environment 被两条规则同时使用：PlanPlatformAgeEviction 用它区分
-	// "参与超期淘汰的是非 test"，PlanRetention 用它决定"谁能被配额淘汰"
-	// （只有 test 包可以）。Platform 只被 PlanPlatformAgeEviction 使用：
-	// 它按端给非 test 包各算一条时间窗口。
+	// Environment 被三条规则同时使用：B 组（外层窗口 / 月度两槽）用它区分
+	// "参与 B 的是非 test"，PlanRetention 用它决定"谁能被配额淘汰"
+	// （只有 test 包可以）。Platform 只被 PlanMonthlySlotEviction 使用：
+	// 它按「平台 × 自然月」分别给两个槽位。
 	Environment string
 	Platform    string
 	// LastAccessedAt 为 nil 表示从未被下载过。
@@ -88,9 +96,10 @@ type RetentionPlan struct {
 //     "没人下载的旧包"比纯按时间更能保住实际价值；
 //  3. 从队首依次保留，直到个数或容量任一约束被撑破；此后剩下的全部淘汰。
 //
-// 为什么非 test 包也进保留集（受保护）：非 test 包的去留由超期规则
-// PlanPlatformAgeEviction 单独管，配额规则若也能删它，就会越过业务优先级——
-// 一个还在 4 个月窗口内的 prd / hotfix 包不该因为桶里 test 包太多而被挤掉。
+// 为什么非 test 包也进保留集（受保护）：非 test 包的去留由 B 组规则
+// （PlanOuterWindowEviction / PlanMonthlySlotEviction）单独管，配额规则若也能删它，
+// 就会越过业务优先级——
+// 一个还在保留窗口内的 prd / hotfix 包不该因为桶里 test 包太多而被挤掉。
 // 但"不被 A 淘汰"不等于"不占 A 的额度"：它们真实占着 R2 的桶，
 // 所以照样计入 66 个 / 9 GiB 的统计（和固定包一样"只占额、不竞争"）。
 // 推论：受保护包自己就把额度占满时，A 会把可淘汰的 test 包全部清空；
@@ -153,86 +162,101 @@ func PlanRetention(candidates []RetentionCandidate) RetentionPlan {
 	return plan
 }
 
-// PlanPlatformAgeEviction 计算「非 test 环境超过保留期」的淘汰项。
+// PlanOuterWindowEviction 计算「非 test 环境超出外层窗口」的淘汰项。
 //
-// 规则：每个端（android / iOS / 鸿蒙）各自以**最新一个非 test 包的创建时间**为锚点，
-// 往前推 retentionAgeMonths 个月得到 cutoff；非 test 且早于 cutoff 的包全部淘汰。
+// 规则：窗口 = 当前自然月 + 往前 (retentionAgeMonths-1) 个自然月，即近 3 个自然月
+// （按 UTC+8 划分）。windowStart 取当月 1 日 00:00:00 再往前推 2 个月；
+// 非 test 且 created_at 严格早于 windowStart 的包全部淘汰。
 //
-// 为什么锚点是「该端最新包」而不是当前时间：包按端分批发布，某端若停更半年，
-// 用 now 当锚点会把整端历史一次清空；以最新包为锚则任何端至少保住最新那个版本，
-// 窗口随该端下一次发布一起向后滚动。
+// 为什么按「当前日期所在月」而不是各端最新包当锚点：口径就是按自然月算的——
+// 窗口要回答的是"最近三个自然月发过的包还在不在"，与谁最近发过版无关。
+// 以最新包为锚会让停更端的时间线永久冻结（那个端的老包永远不会出窗），
+// 空间收不回来；按自然月滚动才真正让历史包逐月出窗，想留的用固定包兜底。
 //
-// 边界：test 包完全不参与这条规则（它们由配额规则负责）；固定包也不淘汰，
-// 但仍参与取锚点——锚点只描述时间线，不表达"该留谁"。
-// 纯函数、不读时钟：cutoff 完全由输入数据决定，单测不必注入时间。
-func PlanPlatformAgeEviction(candidates []RetentionCandidate) []RetentionCandidate {
-	// 第一步：每个端取最新的非 test 包作为时间线锚点。缺该端数据就不产生锚点。
-	anchor := make(map[string]time.Time, 3)
-	for _, c := range candidates {
-		if c.Environment == contract.EnvTest {
-			continue
-		}
-		if c.CreatedAt.After(anchor[c.Platform]) {
-			anchor[c.Platform] = c.CreatedAt
-		}
-	}
+// 边界：test 包完全不参与（它们归配额规则管）；固定包豁免；恰好等于 windowStart
+// 的包保留（严格 Before）。所有平台共用同一条 cutoff——窗口描述时间，不描述谁在发版。
+// 纯函数：now 由调用方传入，单测不必改系统时间。
+func PlanOuterWindowEviction(candidates []RetentionCandidate, now time.Time) []RetentionCandidate {
+	windowStart := startOfMonth(now).AddDate(0, -(retentionAgeMonths - 1), 0)
 
 	var evicted []RetentionCandidate
 	for _, c := range candidates {
 		if c.Environment == contract.EnvTest || c.Pinned {
 			continue
 		}
-		newest, ok := anchor[c.Platform]
-		if !ok {
-			continue
-		}
-		if c.CreatedAt.Before(newest.AddDate(0, -retentionAgeMonths, 0)) {
+		if c.CreatedAt.Before(windowStart) {
 			evicted = append(evicted, c)
 		}
 	}
 	return evicted
 }
 
-// PlanTenantEviction 汇总一个租户本轮该淘汰的全部包（先超期，后配额）。
+// excludeByID 返回 candidates 里去掉 victims（按 ID）之后的子集，保持原顺序。
 //
-// 两步串联，而不是并行取并集，因为两条规则的权限大小不同——**B 的权限大于 A**：
-//  1. 先跑平台超期规则 PlanPlatformAgeEviction（B）：非 test 包按端只留最新包
-//     往前 4 个月。这一步的权限最大——只要超期，非 test 包也删。
-//  2. 把 B 的受害者从候选集里移除后，再对剩余候选跑配额规则 PlanRetention（A）：
-//     A 只淘汰 test 非固定包，非 test 包与固定包在 A 里只占额、不竞争。
-//
-// 为什么必须"先 B 后 A"而不是把两者分别算完拼起来：B 淘汰掉的包马上就要离开桶，
-// 它们释放的字节与个数不该再算在 A 的额度里——否则一批已经删掉的超期包
-// 会继续占着 A 的名额，逼 A 去删本来留得下的 test 包（"为已经不存在的占用背锅"）。
-//
-// 为什么结果不再需要按 ID 去重：B 的受害者必带 `!Pinned && env != test`，
-// A 的受害者必带 `env == test && !Pinned`，两个集合天然不相交，直接拼接即可。
-//
-// 两条规则都是纯函数，组合也保持纯函数：调用方（巡检）只拿结果去执行，
-// 不需要知道某一项是配额挤掉的还是超期淘汰的。返回顺序：B 的受害者在前。
-func PlanTenantEviction(candidates []RetentionCandidate) []RetentionCandidate {
-	// 第一步：超期规则（权限更大，先执行）。
-	ageEvict := PlanPlatformAgeEviction(candidates)
-
-	// 第二步：把 B 已经淘汰的包从候选集移除（按 ID，保持原顺序），
-	// 让它们释放的额度自然退出 A 的统计。
-	aged := make(map[string]struct{}, len(ageEvict))
-	for _, c := range ageEvict {
-		aged[c.ID] = struct{}{}
+// 只有 B 组需要它：B1（外层窗口）的受害者要先移出候选再交给 B2（月度两槽）。
+// 整月都在窗外的组已被 B1 全数淘汰，若还让 B2 看到，同一个月会再产出一份月度名单——
+// 同一个 ID 在结果里出现两次，也破坏"三段不相交、可直接拼接"的前提。
+// 抽成函数是因为"按 ID 过滤并保持顺序"若在调用处手写，很容易一处忘了保序、一处忘了去重。
+func excludeByID(candidates, victims []RetentionCandidate) []RetentionCandidate {
+	if len(victims) == 0 {
+		return candidates // 没有受害者时原样返回，省一次全量拷贝
 	}
-	survivors := make([]RetentionCandidate, 0, len(candidates))
+	gone := make(map[string]struct{}, len(victims))
+	for _, v := range victims {
+		gone[v.ID] = struct{}{}
+	}
+	// 容量按入参上限预分配：victims 是 candidates 的子集只是调用方的约定，
+	// 这里不拿它当不变式（写 -len(victims) 会变成负数容量而 panic）。
+	alive := make([]RetentionCandidate, 0, len(candidates))
 	for _, c := range candidates {
-		if _, gone := aged[c.ID]; gone {
+		if _, dropped := gone[c.ID]; dropped {
 			continue
 		}
-		survivors = append(survivors, c)
+		alive = append(alive, c)
 	}
+	return alive
+}
 
-	// 第三步：A 只在剩余候选里淘汰 test 非固定包。
-	quotaEvict := PlanRetention(survivors).Evict
+// PlanTenantEviction 汇总一个租户本轮该淘汰的全部包
+// （外层窗口 → 月度两槽 → 配额，三段并列相加）。
+//
+// 三条规则各管一段、互不授权，都在同一份候选快照上独立判定：
+//  1. 外层窗口 PlanOuterWindowEviction（B1）：非 test 包落在近 retentionAgeMonths
+//     个自然月之外即淘汰。权限最大——只要出窗，非 test 包也删。
+//  2. 月度两槽 PlanMonthlySlotEviction（B2）：在 B1 的剩余候选里，每个「平台 ×
+//     已结束自然月」只留月中、月末两个代表包（当月不定稿，见该函数注释）。
+//  3. 配额 PlanRetention（A）：只淘汰 test 非固定包，非 test 包与固定包只占额、不竞争。
+//
+// 为什么 A 始终拿**原始全量候选**算额度，而不是 B 淘汰完的剩余：
+// A 的额度口径是"当前桶内全部候选（所有环境、全部体积）"——本轮将要被 B 删掉的包
+// 此刻仍然在桶里占着地方，配额问的是"桶现在有多满"，不是"B 跑完会剩多大"。
+// 两条规则因此是两套独立视图：B 删它的，不影响 A 的统计口径。代价是某轮里
+// A 可能因为几个即将消失的超期包而多淘汰一个 test 包——下一轮巡检就会收敛。
+//
+// B 内部仍是两步：B1 的受害者先退出候选再交给 B2（`excludeByID`）——
+// 这是 B 自己的事（槽位不该被将走的包占住），与 A 的额度口径无关。
+//
+// 为什么结果不需要按 ID 去重：三段受害者天然不相交——B1 与 B2 只碰
+// `env != test && !Pinned`（且 B2 的候选已减掉 B1 的受害者），A 只碰
+// `env == test && !Pinned`。直接拼接即可。
+//
+// 三条规则都是纯函数，组合也保持纯函数：调用方（巡检）只拿结果去执行，
+// 不需要知道某一项是哪条规则判掉的。返回顺序：B1 → B2 → A。
+// now 被 B1 与 B2 共用（同一个时刻，两条规则的"当前自然月"必然一致）。
+func PlanTenantEviction(candidates []RetentionCandidate, now time.Time) []RetentionCandidate {
+	// 第一步：外层窗口（权限最大）。
+	expired := PlanOuterWindowEviction(candidates, now)
 
-	victims := make([]RetentionCandidate, 0, len(ageEvict)+len(quotaEvict))
-	victims = append(victims, ageEvict...)
+	// 第二步：月度两槽。出窗的包先移出候选——它们下轮就走，不该占住某个月的槽位。
+	inWindow := excludeByID(candidates, expired)
+	overSlots := PlanMonthlySlotEviction(inWindow, now)
+
+	// 第三步：配额。始终基于原始全量候选（含将被 B 删掉的包），见函数注释。
+	quotaEvict := PlanRetention(candidates).Evict
+
+	victims := make([]RetentionCandidate, 0, len(expired)+len(overSlots)+len(quotaEvict))
+	victims = append(victims, expired...)
+	victims = append(victims, overSlots...)
 	victims = append(victims, quotaEvict...)
 	return victims
 }
