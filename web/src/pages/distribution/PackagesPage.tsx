@@ -70,21 +70,6 @@ function PackageList({ projectKey }: { projectKey: string }): JSX.Element {
   // 状态放在页面上而不是弹窗内部，因为提交时 remove 需要它；
   // 每次打开弹窗都重置为未勾选，避免上一个包的勾选被沿用到下一个包。
   const [deleteLocal, setDeleteLocal] = useState(false);
-  // remove 闭包按当前勾选态传参：useDeleteAction 内部按 remove 引用更新 confirm，
-  // 因此这里必须把 deleteLocal 放进依赖，否则提交时会一直用首次渲染的值。
-  const removeBuild = useCallback(
-    (target: { id: string }) => removePackage(target, deleteLocal),
-    [removePackage, deleteLocal],
-  );
-  // 成功文案按模式区分：两种删除的后果差别很大，说错了会让人以为文件没了（或还在）。
-  const removal = useDeleteAction<Build & { label: string }>(removeBuild, () => {
-    setNotice(
-      deleteLocal
-        ? '应用包已彻底删除，原下载页与分享链接已失效。'
-        : '已清理对象存储中的副本，卡片与本机文件保留，可用「同步到 R2」重新上传。',
-    );
-    builds.reload();
-  });
   // 同步结果统一走 notice 提示；成功时刷新列表，
   // 状态以服务端返回为准，前端不自己推测 r2State 怎么变。
   // useCallback 保持引用稳定，避免进度恢复 effect 随每次渲染重复触发。
@@ -103,7 +88,33 @@ function PackageList({ projectKey }: { projectKey: string }): JSX.Element {
     progress: syncProgress,
     sync: startSync,
     restore: restoreSync,
+    forget: forgetSync,
   } = useSyncToR2(onSyncResult);
+
+  // remove 闭包按当前勾选态传参：useDeleteAction 内部按 remove 引用更新 confirm，
+  // 因此这里必须把 deleteLocal 放进依赖，否则提交时会一直用首次渲染的值。
+  //
+  // 为什么成功后要 forgetSync：默认删除只清 R2 对象，而卡片上上一轮「同步到 R2
+  // 完成」的快照随之作废——留着它会继续画绿条，还让 justSynced 挡住重推按钮，
+  // 用户就没有入口把包重新传回桶里。失败时（如 400 拒绝清理）对象仍在 R2，
+  // 进度依旧成立，所以只在 remove resolve 之后才清；也因此必须先等删除结果，
+  // 不能先清再删，否则界面会在结果未知时就跳成可点击态。
+  const removeBuild = useCallback(
+    async (target: { id: string }): Promise<void> => {
+      await removePackage(target, deleteLocal);
+      forgetSync(target.id);
+    },
+    [removePackage, deleteLocal, forgetSync],
+  );
+  // 成功文案按模式区分：两种删除的后果差别很大，说错了会让人以为文件没了（或还在）。
+  const removal = useDeleteAction<Build & { label: string }>(removeBuild, () => {
+    setNotice(
+      deleteLocal
+        ? '应用包已彻底删除，原下载页与分享链接已失效。'
+        : '已清理对象存储中的副本，卡片与本机文件保留，可用「同步到 R2」重新上传。',
+    );
+    builds.reload();
+  });
 
   // 重试下载到本机：结果同样走 notice，成功时刷新列表让进度条重新起步。
   const { retryingID, retry: retryPull } = useRetryLocalPull(
@@ -407,13 +418,16 @@ function PackageList({ projectKey }: { projectKey: string }): JSX.Element {
  *
  * 三种不显示的情况，各有原因：
  *   - absent：还没开始下载，显示一条空进度条只会让人以为卡住了；
- *   - 没有 r2 对象（pending）：本机拉不到，进度条没有意义；
+ *   - R2 没有对象（pending / evicted）：本机拉不到，进度条没有意义；
  *   - present 但没有下载记录（本地原本就有文件）：没发生过下载，
  *     不该凭空冒出一条「下载完成」。
  */
 function localProgressOf(build: Build): SyncProgress | undefined {
-  // 没有 R2 对象就没有「下载」这回事——字节都不在桶里。
-  if (build.r2State === 'pending') {
+  // 本机进度描述的是「R2 → 本机」这段搬运。R2 里没有对象就没有搬运可讲：
+  // pending 是还没传上去，evicted 是对象已被清出桶——两者一律不渲染。
+  // 只判 pending 会漏掉 evicted：这类行 localState 仍是 present、字节数也留着，
+  // 于是卡片上一直挂着一条「下载到本机完成」的绿条，看起来像是刚下载完。
+  if (build.r2State !== 'synced') {
     return undefined;
   }
   switch (build.localState) {

@@ -87,6 +87,24 @@ func (t *resyncTracker) done(id string, err error) {
 	st.updated = time.Now()
 }
 
+// forget 立即作废某个包的进度快照，让卡片回到「从未同步过」的干净状态。
+//
+// 为什么必须显式忘记而不是等 TTL：对象一旦离开 R2，上一轮的终态 succeeded
+// 就变成了谎言——卡片会继续画「同步到 R2 完成」的绿条，前端 justSynced 还会
+// 把「同步到 R2」按钮一起挡住，用户根本没有入口重新上传。
+// 更糟的是 tryAdd 把所有已存在的条目（含终态）都当成「已有任务在跑」，
+// 于是下一次点击会被直接受理成功却什么都不传，然后前端又轮询到这个陈旧的
+// succeeded，提示成功而 r2_state 仍是 evicted。
+//
+// 只删展示用快照，不动正在跑的 goroutine：万一真有上传在飞，那一次结束时
+// 调用的 done 会发现条目已不存在而直接返回（done 对缺失条目是 no-op），
+// 旧终态不会被重新写回；事实以对象存储与数据库为准。
+func (t *resyncTracker) forget(id string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.items, id)
+}
+
 // progress 返回进度快照；终态超过 TTL 后回收，避免长期占用内存。
 func (t *resyncTracker) progress(id string) contract.SyncProgress {
 	t.mu.Lock()

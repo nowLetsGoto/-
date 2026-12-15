@@ -2,7 +2,8 @@
  * 「同步到 R2」的交互状态。
  * 职责：管理「受理 → 轮询进度 → 成功提示 / 失败提示」，并按包保存进度快照。
  * 输入：同步成功后刷新列表的回调；页面加载时给出的待检查包 id。
- * 输出：progress（每个包的进度）、sync（发起同步）、restore（从服务端恢复进度）。
+ * 输出：progress（每个包的进度）、sync（发起同步）、restore（从服务端恢复进度）、
+ *       forget（对象离开 R2 后抹掉本地的终态快照）。
  * 边界：不认识包的业务字段，只处理状态流转；请求语义留给 api/builds。
  *
  * 为什么单独成 hook：同步按行独立进行，需要记住「哪一行在转圈、到了百分之几」，
@@ -26,6 +27,7 @@ export function useSyncToR2(onResult: (error: string) => void): {
   progress: Record<string, SyncProgress>;
   sync: (id: string) => void;
   restore: (ids: string[]) => void;
+  forget: (id: string) => void;
 } {
   const [progress, setProgress] = useState<Record<string, SyncProgress>>({});
   const progressRef = useRef<Record<string, SyncProgress>>({});
@@ -108,7 +110,23 @@ export function useSyncToR2(onResult: (error: string) => void): {
     [update, watch],
   );
 
-  return { progress, sync, restore };
+  // forget 抹掉某个包在本地的进度快照，让卡片退回「从未同步过」的样子。
+  //
+  // 为什么需要：对象被清出 R2 之后，上一轮留下的 succeeded 快照就是过期信息——
+  // 卡片会继续画「同步到 R2 完成」，PackageCard 的 justSynced 还会把
+  // 「同步到 R2」按钮一起挡住，用户没有入口重新上传。
+  // 服务端才是权威：删除成功时服务端已把 tracker 里的条目忘掉，
+  // 这里只是把客户端那份展示副本对齐，因此不碰 runningRef、也不取消真实在跑的上传。
+  const forget = useCallback((id: string): void => {
+    if (!progressRef.current[id]) return;
+    // 复制后再删，保持与 update 一致的不可变更新，避免同一份对象被 React 复用。
+    const next = { ...progressRef.current };
+    delete next[id];
+    progressRef.current = next;
+    setProgress(next);
+  }, []);
+
+  return { progress, sync, restore, forget };
 }
 
 /** 轮询到终态为止；每次快照都回传，让进度条持续前进。 */

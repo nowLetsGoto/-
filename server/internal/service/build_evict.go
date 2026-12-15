@@ -81,7 +81,7 @@ func (s *BuildService) EvictTenant(ctx context.Context, mode contract.SessionMod
 		return 0, nil
 	}
 
-	if err := repo.MarkEvicted(ctx, evicted); err != nil {
+	if err := s.markEvicted(ctx, mode, evicted); err != nil {
 		// 对象已删但标记失败：下一次巡检会因 r2_bytes 仍大于 0 而重试删除，
 		// 而 DeleteObject 对不存在的对象视为成功，因此可自愈。
 		return 0, err
@@ -89,6 +89,28 @@ func (s *BuildService) EvictTenant(ctx context.Context, mode contract.SessionMod
 	log.Printf("淘汰完成 tenant=%s 释放 %d 个对象，共 %.1f MB",
 		tenantID, len(evicted), float64(bytesOf(victims))/(1024*1024))
 	return len(evicted), nil
+}
+
+// markEvicted 是「对象离开 R2」的唯一收尾动作：数据库标记与进度清理必须同时发生。
+//
+// 为什么抽成助手而不是让调用方各自 MarkEvicted：这两件事一旦分家就会出错——
+// 只改数据库不清进度，卡片会停留在上一轮的「同步到 R2 完成」，按钮被
+// justSynced 挡住，且服务端 tryAdd 把旧终态当成「已有任务」直接受理不传字节，
+// 于是人以为重推成功了、对象其实还在桶外。把两者绑在同一个函数里，
+// 新增第三条「清对象」路径时也不可能只做一半。
+//
+// 两个调用方都在这里汇合：容量淘汰（EvictTenant）与人工「只清对象存储」。
+func (s *BuildService) markEvicted(ctx context.Context, mode contract.SessionMode, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if err := s.repos.For(mode).MarkEvicted(ctx, ids); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		s.resyncs.forget(id)
+	}
+	return nil
 }
 
 // deleteR2ObjectWithLocalCopy 删除一个包的 R2 对象，删之前必须确认本机有等价副本。

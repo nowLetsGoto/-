@@ -116,7 +116,7 @@ func (s *BuildService) clearR2Object(ctx context.Context, mode contract.SessionM
 	if err := s.deleteR2ObjectWithLocalCopy(ctx, mode, r2, row); err != nil {
 		return contract.Build{}, err
 	}
-	if err := s.repos.For(mode).MarkEvicted(ctx, []string{build.ID}); err != nil {
+	if err := s.markEvicted(ctx, mode, []string{build.ID}); err != nil {
 		return contract.Build{}, err
 	}
 	// 返回带新状态的副本供调用方/审计使用；列表刷新后以数据库为准。

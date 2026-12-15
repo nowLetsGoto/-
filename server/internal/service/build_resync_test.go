@@ -1,6 +1,7 @@
 // build_resync_test.go · 「能否重推」这条规则的单测。
 //
-// 职责：锁定只有 evicted 才允许重推、同一包不会被重复受理，以及进度能推进到终态。
+// 职责：锁定只有 evicted 才允许重推、同一包不会被重复受理、进度能推进到终态，
+// 以及对象离开 R2 后旧终态必须被忘掉（否则重推入口等于失效）。
 // 输入：构造的 Build（只填 r2State）与包 id。
 // 输出：对 checkResyncable 与 resyncTracker 的断言。
 // 边界：纯内存测试，不连库、不碰文件、不需要对象存储。
@@ -78,5 +79,46 @@ func TestResyncTracker(t *testing.T) {
 	tracker.done("b", fmt.Errorf("上传失败"))
 	if got := tracker.progress("b").State; got != contract.SyncStateFailed {
 		t.Fatalf("失败应为 failed，got=%s", got)
+	}
+}
+
+// TestResyncTrackerForget 验证「对象离开 R2 后上一轮终态必须作废」。
+//
+// 这个断言锁的是整条问题的根因：终态 succeeded 若留在 tracker 里，
+// 卡片会继续画「同步到 R2 完成」的绿条并挡住按钮；更隐蔽的是 tryAdd
+// 把这条陈旧记录当成「已有任务」直接返回 false，调用方据此当作已受理，
+// 于是用户点了重推、提示成功、桶里却仍然没有对象。
+func TestResyncTrackerForget(t *testing.T) {
+	var tracker resyncTracker // 零值必须可用，与生产构造方式一致。
+
+	if !tracker.tryAdd("x", 100) {
+		t.Fatal("首次占用应成功")
+	}
+	tracker.done("x", nil)
+	if got := tracker.progress("x").State; got != contract.SyncStateSucceeded {
+		t.Fatalf("上传完成后应为 succeeded，got=%s", got)
+	}
+
+	tracker.forget("x")
+	if got := tracker.progress("x").State; got != contract.SyncStateIdle {
+		t.Fatalf("忘记后应回到 idle，got=%s", got)
+	}
+	// 旧终态不再挡住重推：这是「删掉对象后还能再传一次」的关键一步。
+	if !tracker.tryAdd("x", 100) {
+		t.Fatal("forget 之后同一包应能重新受理")
+	}
+
+	// 幂等：清理一个从未记录过的 id（或重复清理）不该 panic，也不该影响别的条目。
+	if !tracker.tryAdd("y", 300) {
+		t.Fatal("不同包应能同时上传")
+	}
+	tracker.forget("y")
+	tracker.forget("y")
+	tracker.forget("never-seen")
+	if got := tracker.progress("y").State; got != contract.SyncStateIdle {
+		t.Fatalf("重复 forget 后应仍为 idle，got=%s", got)
+	}
+	if got := tracker.progress("x").State; got != contract.SyncStateRunning {
+		t.Fatalf("清理别的 id 不应影响正在跑的条目，got=%s", got)
 	}
 }
