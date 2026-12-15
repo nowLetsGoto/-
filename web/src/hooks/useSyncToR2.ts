@@ -47,9 +47,13 @@ export function useSyncToR2(onResult: (error: string) => void): {
           update(id, result);
           if (result.state === 'succeeded') {
             onResult('');
-          } else {
-            onResult(result.error || '同步失败，请稍后重试');
+            return;
           }
+          // idle 不是失败，是服务端已没有这次任务的记录：上传在飞的微秒级窗口里
+          // 对象离开了 R2（被清理/淘汰），服务端随之 forget 掉条目，轮询就落到 idle。
+          // 这次任务已经作废，进度条消失即可，静默结束——弹「同步失败」纯属误报。
+          if (result.state === 'idle') return;
+          onResult(result.error || '同步失败，请稍后重试');
         })
         .catch((err: unknown) => {
           const message = errorMessage(err);

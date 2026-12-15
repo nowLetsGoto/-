@@ -47,14 +47,21 @@ type resyncTracker struct {
 	items map[string]*resyncState
 }
 
-// tryAdd 尝试占住一个包；返回 false 表示已有任务在跑。
+// tryAdd 尝试占住一个包；返回 false 表示这个包真的正在后台上传。
+//
+// 为什么只有 running 才拒绝：去重的目的是防并发重复上传——同一个对象被两个
+// goroutine 各传一遍，还可能两次回写 r2_state 互相覆盖。终态（succeeded / failed）
+// 不是「在跑」，占着它没有任何保护作用：若挡着，失败后 10 分钟内的重试会被
+// SyncToR2 当成「已受理」直接返回成功，用户以为重试了、实际一个字节都没传，
+// 要等 TTL 过期才恢复。失败重试是正当操作，必须放行。
+// 覆盖终态等于开一次新任务：bytes 从 0 重新计，updated 刷新（新条目天然归零）。
 func (t *resyncTracker) tryAdd(id string, total int64) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.items == nil {
 		t.items = make(map[string]*resyncState)
 	}
-	if _, busy := t.items[id]; busy {
+	if st, busy := t.items[id]; busy && st.state == contract.SyncStateRunning {
 		return false
 	}
 	t.items[id] = &resyncState{state: contract.SyncStateRunning, total: total, updated: time.Now()}
@@ -91,10 +98,8 @@ func (t *resyncTracker) done(id string, err error) {
 //
 // 为什么必须显式忘记而不是等 TTL：对象一旦离开 R2，上一轮的终态 succeeded
 // 就变成了谎言——卡片会继续画「同步到 R2 完成」的绿条，前端 justSynced 还会
-// 把「同步到 R2」按钮一起挡住，用户根本没有入口重新上传。
-// 更糟的是 tryAdd 把所有已存在的条目（含终态）都当成「已有任务在跑」，
-// 于是下一次点击会被直接受理成功却什么都不传，然后前端又轮询到这个陈旧的
-// succeeded，提示成功而 r2_state 仍是 evicted。
+// 把「同步到 R2」按钮一起挡住，用户根本没有入口重新上传；
+// 进度接口也会把这份陈旧结果当成「刚刚同步过」汇报出去，与桶里的真实内容不符。
 //
 // 只删展示用快照，不动正在跑的 goroutine：万一真有上传在飞，那一次结束时
 // 调用的 done 会发现条目已不存在而直接返回（done 对缺失条目是 no-op），
@@ -179,7 +184,8 @@ func (s *BuildService) SyncToR2(ctx context.Context, id string, identity contrac
 	}
 
 	if !s.resyncs.tryAdd(id, info.Size()) {
-		return build, nil // 已在后台同步，重复点击直接受理成功，不重复传字节
+		// 走到这里只可能是真有一次上传在飞（终态不挡重试）：重复点击直接受理成功，不重复传字节
+		return build, nil
 	}
 
 	// 独立 ctx：Cloudflare 超时或用户关页面都不能中断上传。

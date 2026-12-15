@@ -416,18 +416,22 @@ function PackageList({ projectKey }: { projectKey: string }): JSX.Element {
  * running / succeeded / failed 三态。这层映射让两边各说各的话，
  * 将来服务端加状态也不会把前端组件改乱。
  *
- * 三种不显示的情况，各有原因：
+ * 不显示的情况，各有原因：
  *   - absent：还没开始下载，显示一条空进度条只会让人以为卡住了；
- *   - R2 没有对象（pending / evicted）：本机拉不到，进度条没有意义；
+ *   - R2 还没有对象（pending）：本机无从拉取，进度条没有意义；
  *   - present 但没有下载记录（本地原本就有文件）：没发生过下载，
  *     不该凭空冒出一条「下载完成」。
  */
 function localProgressOf(build: Build): SyncProgress | undefined {
-  // 本机进度描述的是「R2 → 本机」这段搬运。R2 里没有对象就没有搬运可讲：
-  // pending 是还没传上去，evicted 是对象已被清出桶——两者一律不渲染。
-  // 只判 pending 会漏掉 evicted：这类行 localState 仍是 present、字节数也留着，
-  // 于是卡片上一直挂着一条「下载到本机完成」的绿条，看起来像是刚下载完。
-  if (build.r2State !== 'synced') {
+  // 本机进度描述的是「R2 → 本机」这段搬运，起点是包已经传上 R2。
+  // 只有 pending 要整条不渲染：包从未传上去过，本机自然也拉不到，没有搬运可讲。
+  //
+  // 为什么 evicted 仍然照常显示（不能跟着 R2 一起抹掉）：
+  // 清理对象存储与容量淘汰都只动桶里的对象，本机安装包一直在，
+  // 「本机已有文件、下载过多少字节」这个事实完全没有变化，绿条依旧是真的。
+  // 这次操作真正作废的只有「同步到 R2」那条进度（由 useSyncToR2.forget
+  // 与服务端 forget 负责）；这里若一并抹掉，用户会以为本机文件也没了。
+  if (build.r2State === 'pending') {
     return undefined;
   }
   switch (build.localState) {

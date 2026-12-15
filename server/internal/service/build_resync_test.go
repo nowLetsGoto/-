@@ -85,9 +85,8 @@ func TestResyncTracker(t *testing.T) {
 // TestResyncTrackerForget 验证「对象离开 R2 后上一轮终态必须作废」。
 //
 // 这个断言锁的是整条问题的根因：终态 succeeded 若留在 tracker 里，
-// 卡片会继续画「同步到 R2 完成」的绿条并挡住按钮；更隐蔽的是 tryAdd
-// 把这条陈旧记录当成「已有任务」直接返回 false，调用方据此当作已受理，
-// 于是用户点了重推、提示成功、桶里却仍然没有对象。
+// 卡片会继续画「同步到 R2 完成」的绿条并挡住按钮，
+// 进度接口也会继续把这份陈旧结果当成「刚刚同步过」汇报出去。
 func TestResyncTrackerForget(t *testing.T) {
 	var tracker resyncTracker // 零值必须可用，与生产构造方式一致。
 
@@ -120,5 +119,60 @@ func TestResyncTrackerForget(t *testing.T) {
 	}
 	if got := tracker.progress("x").State; got != contract.SyncStateRunning {
 		t.Fatalf("清理别的 id 不应影响正在跑的条目，got=%s", got)
+	}
+}
+
+// TestResyncTrackerRetryAfterTerminal 验证终态不挡重试，覆盖回 running 且从头计字节。
+//
+// 为什么必须钉住：tryAdd 返回 false 时 SyncToR2 直接当作「已受理」返回成功。
+// 若 succeeded / failed 也算占用，用户失败后立刻重试会被假受理——
+// 界面提示成功、桶里仍没有对象，要等 10 分钟 TTL 过期才能真正再传一次。
+// 同时要确认放行终态没有把去重放松：真的在跑时重复点击仍须拒绝，别的条目也不受牵连。
+func TestResyncTrackerRetryAfterTerminal(t *testing.T) {
+	var tracker resyncTracker // 零值必须可用，与生产构造方式一致。
+
+	// succeeded 终态可被一次新任务覆盖。
+	if !tracker.tryAdd("a", 100) {
+		t.Fatal("首次占用应成功")
+	}
+	tracker.setBytes("a", 100)
+	tracker.done("a", nil)
+	if got := tracker.progress("a").State; got != contract.SyncStateSucceeded {
+		t.Fatalf("上传完成后应为 succeeded，got=%s", got)
+	}
+	if !tracker.tryAdd("a", 100) {
+		t.Fatal("succeeded 终态不应挡住重推")
+	}
+	restarted := tracker.progress("a")
+	if restarted.State != contract.SyncStateRunning || restarted.Bytes != 0 {
+		t.Fatalf("重试应回到 running 且 bytes 归零，got state=%s bytes=%d",
+			restarted.State, restarted.Bytes)
+	}
+
+	// failed 终态同理：失败后立刻重试是最常见的场景。
+	if !tracker.tryAdd("b", 200) {
+		t.Fatal("不同包应能同时上传")
+	}
+	tracker.setBytes("b", 50)
+	tracker.done("b", fmt.Errorf("上传失败"))
+	if got := tracker.progress("b").State; got != contract.SyncStateFailed {
+		t.Fatalf("失败应为 failed，got=%s", got)
+	}
+	if !tracker.tryAdd("b", 200) {
+		t.Fatal("failed 终态不应挡住重试")
+	}
+	retried := tracker.progress("b")
+	if retried.State != contract.SyncStateRunning || retried.Bytes != 0 || retried.Error != "" {
+		t.Fatalf("重试应回到 running、bytes 归零、错误清空，got state=%s bytes=%d err=%q",
+			retried.State, retried.Bytes, retried.Error)
+	}
+
+	// 去重本身没有放松：真的有任务在跑时，重复点击必须被拒绝。
+	if tracker.tryAdd("b", 200) {
+		t.Fatal("running 期间重复点击仍应被拒绝")
+	}
+	// 覆盖终态只作用于该 id，别的条目（这里 a 也在跑）不受影响。
+	if got := tracker.progress("a").State; got != contract.SyncStateRunning {
+		t.Fatalf("重试 b 不应影响 a 的进度，got=%s", got)
 	}
 }
